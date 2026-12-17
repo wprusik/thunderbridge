@@ -152,7 +152,26 @@ pub async fn send_mail(
     let to_list = header_addrs(parsed.to());
     let cc_list = header_addrs(parsed.cc());
 
-    // 1) Draft (body encrypted to self).
+    // Only the explicit Proton external classification permits clear delivery.
+    // Resolve every recipient before creating a draft to avoid partial side effects.
+    const RECIPIENT_INTERNAL: i32 = 1;
+    const RECIPIENT_EXTERNAL: i32 = 2;
+    let mut internal = Vec::new();
+    let mut external = Vec::new();
+    for recipient in envelope_rcpts {
+        let response = session.client.get_public_keys(recipient).await?;
+        match response.recipient_type {
+            RECIPIENT_INTERNAL => {
+                let key = response.keys.into_iter().find(|k| !k.public_key.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("missing encryption key for Proton recipient"))?;
+                internal.push((recipient.clone(), key.public_key));
+            }
+            RECIPIENT_EXTERNAL => external.push(recipient.clone()),
+            _ => anyhow::bail!("unknown recipient encryption policy"),
+        }
+    }
+
+    // Draft (body encrypted to self).
     let enc_body = session.keyring.encrypt_to_self(&body)?;
     let draft = CreateDraftReq {
         message: DraftMessage {
@@ -172,22 +191,7 @@ pub async fn send_mail(
     };
     let draft_id = session.client.create_draft(&draft).await?;
 
-    // 2) Split recipients into internal (Proton, has a PGP key) / external (cleartext).
-    let mut internal: Vec<(String, String)> = Vec::new(); // (email, armored pubkey)
-    let mut external: Vec<String> = Vec::new();
-    for rcpt in envelope_rcpts {
-        match session.client.get_public_keys(rcpt).await {
-            Ok(p) if p.recipient_type == 1 => {
-                match p.keys.into_iter().find(|k| !k.public_key.is_empty()) {
-                    Some(k) => internal.push((rcpt.clone(), k.public_key)),
-                    None => external.push(rcpt.clone()),
-                }
-            }
-            _ => external.push(rcpt.clone()),
-        }
-    }
-
-    // 3) Packages: internal = encrypted+signed SEIPD + PKESK; external = signed cleartext.
+    // Packages: internal = encrypted+signed SEIPD + PKESK; external = signed cleartext.
     let mut packages: Vec<PackageSet> = Vec::new();
 
     if !internal.is_empty() {

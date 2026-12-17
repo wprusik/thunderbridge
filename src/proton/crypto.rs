@@ -5,6 +5,8 @@
 //! address keys are unlocked via the `Token` field (encrypted to the user key). On
 //! older accounts the address key is unlocked directly with the bcrypt-derived password.
 
+use std::collections::HashMap;
+
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use pgp::composed::{ArmorOptions, Deserializable, Message, MessageBuilder, SignedPublicKey, SignedSecretKey};
@@ -14,6 +16,8 @@ use pgp::packet::PublicKeyEncryptedSessionKey;
 use pgp::ser::Serialize as PgpSerialize;
 use pgp::types::{Password, SigningKey};
 use proton_srp::mailbox_password_hash;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use super::mail::{Address, KeySalt, User};
 
@@ -25,6 +29,8 @@ pub enum CryptoError {
     NoSalt(String),
     #[error("no usable key")]
     NoKey,
+    #[error("the mailbox password could not unlock the Proton keys")]
+    UnlockFailed,
     #[error("could not decrypt with any key")]
     DecryptFailed,
 }
@@ -33,6 +39,46 @@ struct AddrKey {
     skey: SignedSecretKey,
     /// Key passphrase (Password is not Clone; built with Password::from when needed).
     pw: String,
+}
+
+impl Drop for AddrKey {
+    fn drop(&mut self) {
+        self.pw.zeroize();
+    }
+}
+
+/// Derived PGP passphrases indexed by key ID. These unlock mailbox keys but are
+/// separate from the password accepted by Proton's SRP login.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct PgpPassphrases(HashMap<String, String>);
+
+impl Drop for PgpPassphrases {
+    fn drop(&mut self) {
+        for passphrase in self.0.values_mut() {
+            passphrase.zeroize();
+        }
+    }
+}
+
+impl PgpPassphrases {
+    pub fn from_mailbox_password(salts: &[KeySalt], password: &str) -> Result<Self, CryptoError> {
+        let mut passphrases = Self::default();
+        for entry in salts {
+            if let Some(salt) = &entry.salt {
+                let derived = key_pw(password, salt)?;
+                passphrases.0.insert(entry.id.clone(), derived);
+            }
+        }
+        if passphrases.is_empty() {
+            return Err(CryptoError::NoKey);
+        }
+        Ok(passphrases)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// Unlocked address keys; used to decrypt message bodies.
@@ -51,11 +97,8 @@ impl Keyring {
     pub fn unlock(
         user: &User,
         addresses: &[Address],
-        salts: &[KeySalt],
-        mailbox_password: &str,
+        passphrases: &PgpPassphrases,
     ) -> Result<Self, CryptoError> {
-        let salt_for = |id: &str| salts.iter().find(|s| s.id == id).and_then(|s| s.salt.clone());
-
         // The user's primary key (address key tokens are encrypted to it).
         let user_key = user
             .keys
@@ -65,9 +108,12 @@ impl Keyring {
             .ok_or(CryptoError::NoKey)?;
         let (user_skey, _) = SignedSecretKey::from_string(&user_key.private_key)
             .map_err(|e| CryptoError::Pgp(format!("user key: {e}")))?;
-        let user_salt =
-            salt_for(&user_key.id).ok_or_else(|| CryptoError::NoSalt(user_key.id.clone()))?;
-        let user_pw = Password::from(key_pw(mailbox_password, &user_salt)?);
+        let user_passphrase = passphrases.0.get(&user_key.id)
+            .ok_or_else(|| CryptoError::NoSalt(user_key.id.clone()))?;
+        let user_pw = Password::from(user_passphrase.clone());
+        user_skey.primary_key.unlock(&user_pw, |_, _| Ok(()))
+            .and_then(|result| result)
+            .map_err(|_| CryptoError::UnlockFailed)?;
 
         let mut keys = Vec::new();
         for addr in addresses {
@@ -86,8 +132,8 @@ impl Keyring {
                         Err(_) => continue,
                     }
                 } else {
-                    match salt_for(&k.id) {
-                        Some(s) => key_pw(mailbox_password, &s)?,
+                    match passphrases.0.get(&k.id) {
+                        Some(pw) => pw.clone(),
                         None => continue,
                     }
                 };

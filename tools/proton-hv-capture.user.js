@@ -4,6 +4,7 @@
 // @match        https://verify.proton.me/*
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      127.0.0.1
 // @connect      localhost
 // ==/UserScript==
@@ -11,27 +12,41 @@
 // Runs on verify.proton.me. The user solves the CAPTCHA MANUALLY; the page sends the
 // solved token to window.parent via postMessage. This script hooks that postMessage
 // (in page context via unsafeWindow) and automatically POSTs the token to
-// thunderbridge's local listener (127.0.0.1:8722). No automated solving — only the
+// thunderbridge's one-time listener on 127.0.0.1. No automated solving — only the
 // delivery is automated.
 
 (function () {
   'use strict';
 
-  const PORT = 8722;
+  const callback = new URLSearchParams(location.hash.slice(1));
+  const nonce = callback.get('thunderbridge') || '';
+  const port = callback.get('port') || '';
+  const endpoint = /^[a-f0-9]{32}$/.test(nonce) && /^\d{1,5}$/.test(port)
+    && Number(port) > 0 && Number(port) <= 65535
+    ? 'http://127.0.0.1:' + port + '/token/' + nonce
+    : null;
   const seen = new Set();
 
   function deliver(token) {
     if (!token || seen.has(token)) return;
     seen.add(token);
-    console.log('%c[thunderbridge] token captured -> sending to thunderbridge', 'color:#0f0');
+    if (!endpoint) {
+      banner('Copy this verification response into thunderbridge:\n' + token, '#5a1a1a');
+      return;
+    }
     try {
       GM_xmlhttpRequest({
         method: 'POST',
-        url: 'http://127.0.0.1:' + PORT + '/token',
+        url: endpoint,
         data: token,
+        anonymous: true,
         headers: { 'Content-Type': 'text/plain' },
-        onload: function () {
-          banner('Sent to thunderbridge — you can return to the terminal.', '#0b3d0b');
+        onload: function (response) {
+          if (response.status === 204) {
+            banner('Sent to thunderbridge. You can return to sign-in.', '#0b3d0b');
+          } else {
+            banner('Copy this verification response into thunderbridge:\n' + token, '#5a1a1a');
+          }
         },
         onerror: function () {
           banner('Could not reach thunderbridge (is `auth` running?). Token:\n' + token, '#5a1a1a');
@@ -96,6 +111,7 @@
 
   // Classic listener (for cases posted to the same origin).
   w.addEventListener('message', function (e) {
+    if (e.origin !== 'https://verify.proton.me') return;
     const t = fromMessage(e.data);
     if (t) { deliver(t); return; }
     // Surface unrecognized messages so a future format change is easy to diagnose.

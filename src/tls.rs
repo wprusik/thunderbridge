@@ -1,54 +1,78 @@
-//! Self-signed TLS certificate generation/loading and the TlsAcceptor.
-//! The certificate is saved in the config directory and stays stable across restarts
-//! (trust the certificate once in Thunderbird → permanent).
-
+//! A stable loopback TLS identity stored separately from exported certificates.
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio_rustls::rustls::ServerConfig;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use serde::{Deserialize, Serialize};
 use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use zeroize::{Zeroize, Zeroizing};
 
-fn config_dir() -> Option<PathBuf> {
-    let d = directories::ProjectDirs::from("", "", "thunderbridge")?
-        .config_dir()
-        .to_path_buf();
-    std::fs::create_dir_all(&d).ok()?;
-    Some(d)
+use crate::state;
+
+#[derive(Deserialize, Serialize)]
+struct TlsIdentity {
+    certificate: Vec<u8>,
+    key: Vec<u8>,
 }
 
-fn load_or_generate() -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
-    let d = config_dir().ok_or_else(|| anyhow::anyhow!("no config directory"))?;
-    let cert_path = d.join("tls-cert.der");
-    let key_path = d.join("tls-key.der");
-    if let (Ok(c), Ok(k)) = (std::fs::read(&cert_path), std::fs::read(&key_path))
-        && !c.is_empty() && !k.is_empty() {
-            return Ok((c, k));
+impl Drop for TlsIdentity {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+fn load_or_generate() -> anyhow::Result<TlsIdentity> {
+    let dir = state::dir()?;
+    let _lock = state::lock(&dir.join("tls.lock"))?;
+    let path = dir.join("tls-identity.json");
+    match fs::read(&path) {
+        Ok(contents) => return Ok(serde_json::from_slice(&Zeroizing::new(contents))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let cert_path = dir.join("tls-cert.der");
+    let key_path = dir.join("tls-key.der");
+    let identity = match (fs::read(&cert_path), fs::read(&key_path)) {
+        (Ok(certificate), Ok(key)) => TlsIdentity { certificate, key },
+        (Err(cert), Err(key))
+            if cert.kind() == std::io::ErrorKind::NotFound
+                && key.kind() == std::io::ErrorKind::NotFound =>
+        {
+            let generated = rcgen::generate_simple_self_signed(vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+            ])?;
+            TlsIdentity {
+                certificate: generated.cert.der().to_vec(),
+                key: generated.signing_key.serialize_der(),
+            }
         }
-    let ck = rcgen::generate_simple_self_signed(vec![
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-    ])?;
-    let cert_der = ck.cert.der().to_vec();
-    let key_der = ck.signing_key.serialize_der();
-    std::fs::write(&cert_path, &cert_der).ok();
-    std::fs::write(&key_path, &key_der).ok();
-    Ok((cert_der, key_der))
+        _ => anyhow::bail!("could not read the existing loopback TLS key pair"),
+    };
+
+    // The certificate and its private key commit together.
+    state::write(&path, &Zeroizing::new(serde_json::to_vec(&identity)?))?;
+    if key_path.exists() {
+        fs::remove_file(key_path)?;
+    }
+    Ok(identity)
 }
 
-/// Path to the self-signed certificate (DER), generating it on first call.
 pub fn cert_der_path() -> anyhow::Result<PathBuf> {
-    let d = config_dir().ok_or_else(|| anyhow::anyhow!("no config directory"))?;
-    load_or_generate()?; // ensure the cert/key exist on disk
-    Ok(d.join("tls-cert.der"))
+    let path = state::dir()?.join("tls-cert.der");
+    let identity = load_or_generate()?;
+    state::write(&path, &identity.certificate)?;
+    Ok(path)
 }
 
-/// The self-signed certificate as PEM text, generating it on first call.
 pub fn cert_pem() -> anyhow::Result<String> {
-    use base64::engine::general_purpose::STANDARD as B64;
-    use base64::Engine;
-    let (cert_der, _key) = load_or_generate()?;
-    let b64 = B64.encode(&cert_der);
+    let identity = load_or_generate()?;
+    let b64 = B64.encode(&identity.certificate);
     let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
     for chunk in b64.as_bytes().chunks(64) {
         out.push_str(std::str::from_utf8(chunk)?);
@@ -59,12 +83,16 @@ pub fn cert_pem() -> anyhow::Result<String> {
 }
 
 pub fn acceptor() -> anyhow::Result<TlsAcceptor> {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-    let (cert_der, key_der) = load_or_generate()?;
-    let certs = vec![CertificateDer::from(cert_der)];
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+    let mut identity = load_or_generate()?;
+    let certs = vec![CertificateDer::from(std::mem::take(&mut identity.certificate))];
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::mem::take(&mut identity.key)));
+    // The local listener uses the same ring backend as our HTTPS client.
+    // Post-quantum suites are not necessary for same-machine connections.
+    #[expect(deprecated)]
+    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    let config = ServerConfig::builder_with_provider(Arc::new(provider))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)?;
     Ok(TlsAcceptor::from(Arc::new(config)))
 }

@@ -9,12 +9,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+use tokio::io::{split, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 use crate::proton::messages::Message;
-use crate::session::Session;
+use crate::session::{Session, SessionSlot};
+use crate::transport;
+use tokio::sync::Semaphore;
+use zeroize::Zeroizing;
 use crate::uidmap::UidStore;
 
 /// State shared by every connection: the one authenticated session (so a single `Client`
@@ -22,8 +25,10 @@ use crate::uidmap::UidStore;
 /// connections no longer race and invalidate each other's tokens) plus a short-lived
 /// per-folder listing cache (so Thunderbird's many overlapping SELECTs of a big folder
 /// don't each re-page the entire folder from Proton's slow deep pagination).
-struct SharedState {
-    session: tokio::sync::Mutex<Option<Arc<Session>>>,
+pub(crate) struct SharedState {
+    session: Arc<SessionSlot>,
+    namespace: Option<String>,
+    uids: std::sync::Mutex<UidStore>,
     folder_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<CachedFolder>>>>>,
 }
 type SharedSession = Arc<SharedState>;
@@ -34,73 +39,54 @@ struct CachedFolder {
     msgs: Arc<Vec<Msg>>,
 }
 
-/// Plain TCP IMAP listener.
+impl SharedState {
+    pub fn new(session: Arc<SessionSlot>, namespace: Option<String>) -> anyhow::Result<Self> {
+        let uids = std::sync::Mutex::new(UidStore::load(namespace.as_deref())?);
+        Ok(Self {
+            session,
+            namespace,
+            uids,
+            folder_locks: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn folder_ids(&self, label: &str) -> (u32, u32) {
+        let mut uids = self.uids.lock().unwrap();
+        (uids.uidvalidity(label), uids.uidnext(label))
+    }
+}
+
 pub async fn serve(username: String, port: u16) -> anyhow::Result<()> {
-    accept_loop(username, port, None).await
+    let listener = transport::listen(port).await?;
+    let shared = SharedState::new(Arc::new(SessionSlot::default()), None)?;
+    serve_bound(listener, Arc::from(username), None, Arc::new(shared)).await
 }
 
-/// TLS (implicit) IMAP listener.
-pub async fn serve_tls(username: String, port: u16, acceptor: TlsAcceptor) -> anyhow::Result<()> {
-    accept_loop(username, port, Some(acceptor)).await
-}
-
-async fn accept_loop(
-    username: String,
-    port: u16,
+pub async fn serve_bound(
+    listener: TcpListener,
+    username: Arc<str>,
     tls: Option<TlsAcceptor>,
+    shared: SharedSession,
 ) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
-    eprintln!(
-        "IMAP{}: listening on 127.0.0.1:{port} (user: {username})",
-        if tls.is_some() { " (TLS)" } else { "" }
-    );
-    let username = Arc::new(username);
-    let shared: SharedSession = Arc::new(SharedState {
-        session: tokio::sync::Mutex::new(None),
-        folder_locks: std::sync::Mutex::new(HashMap::new()),
-    });
+    let connections = Arc::new(Semaphore::new(transport::MAX_CONNECTIONS));
     loop {
-        let (tcp, peer) = listener.accept().await?;
-        let username = username.clone();
+        let permit = Arc::clone(&connections).acquire_owned().await?;
+        let (tcp, _) = listener.accept().await?;
+        let username = Arc::clone(&username);
+        let shared = Arc::clone(&shared);
         let tls = tls.clone();
-        let shared = shared.clone();
         tokio::spawn(async move {
-            let res = match tls {
-                Some(acc) => match acc.accept(tcp).await {
-                    Ok(s) => handle_conn(s, &username, shared).await,
-                    Err(e) => {
-                        eprintln!("IMAP [{peer}] TLS handshake: {e}");
-                        return;
-                    }
-                },
-                None => handle_conn(tcp, &username, shared).await,
-            };
-            match res {
-                Ok(()) => eprintln!("IMAP [{peer}] connection closed by client"),
-                Err(e) => eprintln!("IMAP [{peer}] connection ended: {e}"),
+            let _permit = permit;
+            if let Some(acceptor) = tls {
+                if let Ok(Ok(stream)) = tokio::time::timeout(transport::HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+                    let _ = handle_conn(stream, &username, shared).await;
+                }
+            } else {
+                let _ = handle_conn(tcp, &username, shared).await;
             }
         });
     }
 }
-
-/// Returns the one shared authenticated session, opening it on the first successful login.
-/// The bridge password is validated on every call (a cheap decrypt of the stored session)
-/// so a wrong password is still rejected even when a session is already cached. Holding the
-/// lock across `Session::open` also serializes concurrent first-logins to a single open.
-async fn get_or_open_session(
-    shared: &SharedSession,
-    username: &str,
-    pass: &str,
-) -> anyhow::Result<Arc<Session>> {
-    crate::store::load(username, pass).map_err(|_| anyhow::anyhow!("invalid credentials"))?;
-    let mut guard = shared.session.lock().await;
-    if guard.is_none() {
-        let s = Session::open(username, pass).await?;
-        *guard = Some(Arc::new(s));
-    }
-    Ok(guard.as_ref().unwrap().clone())
-}
-
 /// Loads a folder listing through the shared cache. Concurrent SELECTs of the same folder
 /// serialize on a per-folder lock so only one actually re-pages Proton; a fetch newer than
 /// `TTL` is served straight from memory, which is what stops Thunderbird's overlapping
@@ -109,7 +95,6 @@ async fn load_folder_cached(
     shared: &SharedSession,
     s: &Session,
     label: &str,
-    uidmap: &mut UidStore,
 ) -> anyhow::Result<Arc<Vec<Msg>>> {
     const TTL: Duration = Duration::from_secs(300);
     let lock = {
@@ -125,7 +110,7 @@ async fn load_folder_cached(
     {
         return Ok(cf.msgs.clone());
     }
-    let (loaded, complete) = load_folder(s, label, uidmap).await?;
+    let (loaded, complete) = load_folder(s, label, shared).await?;
     let msgs = Arc::new(loaded);
     // Only cache a complete listing; a truncated one is served once but re-fetched next time.
     if complete {
@@ -160,33 +145,25 @@ struct Conn<S: AsyncRead + AsyncWrite + Unpin> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     async fn send(&mut self, s: &str) -> std::io::Result<()> {
-        self.writer.write_all(s.as_bytes()).await?;
-        self.writer.flush().await
+        tokio::time::timeout(transport::WRITE_TIMEOUT, async {
+            self.writer.write_all(s.as_bytes()).await?;
+            self.writer.flush().await
+        })
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "client write timed out"))?
     }
-    /// Best-effort clean shutdown so the final TLS records + close_notify are sent
-    /// (the client may already be gone, so errors are ignored).
+
     async fn shutdown(&mut self) {
-        let _ = self.writer.shutdown().await;
+        let _ = tokio::time::timeout(transport::HANDSHAKE_TIMEOUT, self.writer.shutdown()).await;
     }
-    async fn read_line(&mut self) -> std::io::Result<Option<String>> {
-        let mut buf = Vec::new();
-        loop {
-            let b = match self.reader.read_u8().await {
-                Ok(b) => b,
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-                Err(e) => return Err(e),
-            };
-            if b == b'\n' {
-                break;
-            }
-            if b != b'\r' {
-                buf.push(b);
-            }
-        }
-        Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+
+    async fn read_line(&mut self, timeout: Duration) -> std::io::Result<Option<String>> {
+        transport::read_line(&mut self.reader, timeout, transport::LINE_LIMIT).await?
+            .map(|bytes| String::from_utf8(bytes)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid IMAP command")))
+            .transpose()
     }
 }
-
 /// Proton system folders (display name -> label ID -> RFC 6154 SPECIAL-USE attribute).
 /// The attribute lets Thunderbird recognize special folders (notably "\All" for All Mail)
 /// instead of treating them as ordinary mailboxes.
@@ -242,11 +219,13 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let mut folders: Vec<Folder> = Vec::new();
     let mut mailbox: Vec<Msg> = Vec::new();
     let mut selected_label: Option<String> = None;
-    let mut uidmap = UidStore::load();
 
-    while let Some(line) = c.read_line().await? {
+    loop {
+        let timeout = if session.is_some() { transport::COMMAND_TIMEOUT } else { transport::AUTH_TIMEOUT };
+        let Some(line) = c.read_line(timeout).await? else { break };
+        let line = Zeroizing::new(line);
         let (tag, rest) = split_tag(&line);
-        if tag.is_empty() {
+        if tag.is_empty() || tag.len() > 128 || !tag.bytes().all(|b| b.is_ascii_graphic()) {
             continue;
         }
         let (cmd, args) = split_cmd(rest);
@@ -259,35 +238,24 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
             (cmd_up.clone(), args, false)
         };
 
-        // TEMP diagnostics: trace the raw command exchange (password redacted).
-        if eff_cmd == "LOGIN" {
-            eprintln!("IMAP <- {tag} LOGIN <redacted>");
-        } else {
-            eprintln!("IMAP <- {line}");
-        }
-
         match eff_cmd.as_str() {
             "CAPABILITY" => {
-                c.send("* CAPABILITY IMAP4rev1 IDLE UIDPLUS LITERAL+ SPECIAL-USE LIST-EXTENDED\r\n").await?;
+                c.send("* CAPABILITY IMAP4rev1 IDLE SPECIAL-USE LIST-EXTENDED\r\n").await?;
                 c.send(&format!("{tag} OK CAPABILITY completed\r\n")).await?;
             }
             "LOGIN" => {
-                let (_user, pass) = {
-                    let toks = tokenize(eff_args);
-                    (
-                        toks.first().cloned().unwrap_or_default(),
-                        toks.get(1).cloned().unwrap_or_default(),
-                    )
+                let pass = {
+                    let toks = Zeroizing::new(tokenize(eff_args));
+                    Zeroizing::new(toks.get(1).cloned().unwrap_or_default())
                 };
-                match get_or_open_session(&shared, username, &pass).await {
+                match shared.session.open(username, &pass).await {
                     Ok(s) => {
                         folders = build_folders(&s).await;
                         session = Some(s);
                         c.send(&format!("{tag} OK LOGIN completed\r\n")).await?;
                     }
-                    Err(e) => {
-                        eprintln!("IMAP login error: {e}");
-                        c.send(&format!("{tag} NO [AUTHENTICATIONFAILED] {e}\r\n")).await?;
+                    Err(_) => {
+                        c.send(&format!("{tag} NO [AUTHENTICATIONFAILED] Authentication failed\r\n")).await?;
                     }
                 }
             }
@@ -307,8 +275,8 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
                         format!("\\HasNoChildren {}", f.attr)
                     };
                     c.send(&format!(
-                        "* {eff_cmd} ({attrs}) \"/\" \"{}\"\r\n",
-                        f.name
+                        "* {eff_cmd} ({attrs}) \"/\" {}\r\n",
+                        q(&f.name)
                     ))
                     .await?;
                 }
@@ -329,13 +297,12 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     continue;
                 };
                 let s = session.as_ref().unwrap().clone();
-                match load_folder_cached(&shared, &s, &folder.label, &mut uidmap).await {
+                match load_folder_cached(&shared, &s, &folder.label).await {
                     Ok(msgs) => {
                         mailbox = (*msgs).clone();
                         selected_label = Some(folder.label.clone());
                         let n = mailbox.len();
-                        let uidvalidity = uidmap.uidvalidity(&folder.label);
-                        let uidnext = uidmap.uidnext(&folder.label);
+                        let (uidvalidity, uidnext) = shared.folder_ids(&folder.label);
                         let unseen = mailbox.iter().filter(|m| m.meta.unread != 0).count();
                         c.send(&format!("* {n} EXISTS\r\n")).await?;
                         c.send("* 0 RECENT\r\n").await?;
@@ -346,11 +313,9 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
                         c.send(&format!("* OK [UNSEEN {}] first unseen\r\n", unseen)).await?;
                         let access = if eff_cmd == "EXAMINE" { "READ-ONLY" } else { "READ-WRITE" };
                         c.send(&format!("{tag} OK [{access}] {eff_cmd} completed\r\n")).await?;
-                        eprintln!("IMAP -> {} SELECT OK: {n} EXISTS (unseen {unseen}, uidnext {uidnext})", folder.name);
                     }
-                    Err(e) => {
-                        c.send(&format!("{tag} NO {e}\r\n")).await?;
-                        eprintln!("IMAP -> {} SELECT FAILED: {e}", folder.name);
+                    Err(_) => {
+                        c.send(&format!("{tag} NO Could not load folder\r\n")).await?;
                     }
                 }
             }
@@ -375,7 +340,7 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     let unseen = mailbox.iter().filter(|m| m.meta.unread != 0).count();
                     (mailbox.len(), unseen)
                 } else if let Some(s) = session.as_ref() {
-                    match load_folder_cached(&shared, s, &label, &mut uidmap).await {
+                    match load_folder_cached(&shared, s, &label).await {
                         Ok(msgs) => {
                             let unseen = msgs.iter().filter(|m| m.meta.unread != 0).count();
                             (msgs.len(), unseen)
@@ -385,10 +350,10 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 } else {
                     (0, 0)
                 };
-                let uidvalidity = uidmap.uidvalidity(&label);
-                let uidnext = uidmap.uidnext(&label);
+                let (uidvalidity, uidnext) = shared.folder_ids(&label);
                 c.send(&format!(
-                    "* STATUS \"{name}\" (MESSAGES {n} UIDNEXT {uidnext} UIDVALIDITY {uidvalidity} UNSEEN {unseen} RECENT 0)\r\n"
+                    "* STATUS {} (MESSAGES {n} UIDNEXT {uidnext} UIDVALIDITY {uidvalidity} UNSEEN {unseen} RECENT 0)\r\n",
+                    q(&name)
                 ))
                 .await?;
                 c.send(&format!("{tag} OK STATUS completed\r\n")).await?;
@@ -398,9 +363,8 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     c.send(&format!("{tag} NO not authenticated\r\n")).await?;
                     continue;
                 }
-                let n = handle_fetch(&mut c, session.as_ref().unwrap(), &mailbox, eff_args, is_uid).await?;
+                handle_fetch(&mut c, session.as_ref().unwrap(), &mailbox, eff_args, is_uid).await?;
                 c.send(&format!("{tag} OK FETCH completed\r\n")).await?;
-                eprintln!("IMAP -> FETCH OK: {n} messages returned");
             }
             "STORE" => {
                 if let (Some(s), Some(label)) = (session.as_ref(), selected_label.as_ref()) {
@@ -426,7 +390,7 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
             "IDLE" => {
                 c.send("+ idling\r\n").await?;
                 loop {
-                    match c.read_line().await? {
+                    match c.read_line(transport::COMMAND_TIMEOUT).await? {
                         Some(l) if l.trim().eq_ignore_ascii_case("DONE") => break,
                         Some(_) => {}
                         None => return Ok(()),
@@ -450,7 +414,7 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
 async fn load_folder(
     s: &Session,
     label: &str,
-    uidmap: &mut UidStore,
+    shared: &SharedState,
 ) -> anyhow::Result<(Vec<Msg>, bool)> {
     // Safety backstop only. Loading the whole folder keeps the IMAP UID set stable (a
     // sliding "newest N" window would silently drop low-UID messages with no EXPUNGE, which
@@ -466,8 +430,7 @@ async fn load_folder(
             // Tolerate a mid-folder API hiccup: return what we already have instead of
             // failing the whole SELECT, which would leave the folder empty in the client.
             // Mark the load incomplete so it is not cached.
-            Err(e) if !metas.is_empty() => {
-                eprintln!("  IMAP: {label} list stopped at page {page}: {e}");
+            Err(_) if !metas.is_empty() => {
                 complete = false;
                 break;
             }
@@ -479,14 +442,12 @@ async fn load_folder(
             break;
         }
         page += 1;
-        if page % 5 == 0 {
-            eprintln!("  IMAP: {label} fetched {} messages...", metas.len());
-        }
     }
     // Keep only the newest MAX_MESSAGES (metas are newest-first before the time sort).
     metas.truncate(MAX_MESSAGES);
     // Ascending time (oldest first) -> persistent UID; then order by UID.
     metas.sort_by_key(|m| m.time);
+    let mut uidmap = shared.uids.lock().unwrap();
     let mut out: Vec<Msg> = metas
         .into_iter()
         .map(|m| {
@@ -495,40 +456,31 @@ async fn load_folder(
         })
         .collect();
     out.sort_by_key(|m| m.uid);
-    uidmap.save();
+    uidmap.save(shared.namespace.as_deref())?;
     Ok((out, complete))
 }
 
 /// Resolves the FETCH set (seq or uid) and returns (seq, &Msg) pairs.
 fn select_targets<'a>(set: &str, is_uid: bool, mailbox: &'a [Msg]) -> Vec<(usize, &'a Msg)> {
-    let mut out = Vec::new();
-    let max_seq = mailbox.len();
-    let max_uid = mailbox.last().map(|m| m.uid).unwrap_or(0);
-    for part in set.split(',') {
-        let (lo, hi) = if let Some((a, b)) = part.split_once(':') {
-            let hi_default = if is_uid { max_uid } else { max_seq as u32 };
-            let lo = a.parse::<u32>().unwrap_or(1);
-            let hi = if b == "*" {
-                hi_default
-            } else {
-                b.parse::<u32>().unwrap_or(hi_default)
-            };
-            (lo.min(hi), lo.max(hi))
-        } else if part == "*" {
-            let v = if is_uid { max_uid } else { max_seq as u32 };
-            (v, v)
-        } else {
-            let v = part.parse::<u32>().unwrap_or(0);
-            (v, v)
-        };
-        for (i, m) in mailbox.iter().enumerate() {
-            let key = if is_uid { m.uid } else { (i + 1) as u32 };
-            if key >= lo && key <= hi {
-                out.push((i + 1, m));
-            }
+    let highest = if is_uid { mailbox.last().map_or(0, |message| message.uid) } else { mailbox.len() as u32 };
+    let endpoint = |value: &str| {
+        if value == "*" { Some(highest) } else { value.parse::<u32>().ok().filter(|n| *n != 0) }
+    };
+    let mut ranges: Vec<_> = set.split(',').filter_map(|part| {
+        let (a, b) = part.split_once(':').unwrap_or((part, part));
+        let (a, b) = (endpoint(a)?, endpoint(b)?);
+        Some((a.min(b), a.max(b)))
+    }).collect();
+    ranges.sort_unstable();
+    let mut ranges = ranges.into_iter().peekable();
+    mailbox.iter().enumerate().filter_map(|(index, message)| {
+        let sequence = index + 1;
+        let key = if is_uid { message.uid } else { sequence as u32 };
+        while ranges.peek().is_some_and(|&(_, end)| end < key) {
+            ranges.next();
         }
-    }
-    out
+        ranges.peek().filter(|&&(start, _)| start <= key).map(|_| (sequence, message))
+    }).collect()
 }
 
 async fn handle_fetch<S: AsyncRead + AsyncWrite + Unpin + Send>(
@@ -685,8 +637,7 @@ async fn fetch_full(session: &Session, id: &str) -> Option<Message> {
     for attempt in 0..3u32 {
         match session.client.get_message(id).await {
             Ok(m) => return Some(m),
-            Err(e) => {
-                eprintln!("IMAP get_message {id} attempt {} failed: {e}", attempt + 1);
+            Err(_) => {
                 tokio::time::sleep(std::time::Duration::from_millis(400 * (attempt as u64 + 1)))
                     .await;
             }
@@ -742,16 +693,16 @@ fn synth_headers(m: &Message) -> String {
     };
     format!(
         "From: {from}\r\nTo: {to}\r\nSubject: {}\r\nDate: {}\r\nContent-Type: {ct}\r\nMIME-Version: 1.0",
-        m.subject,
+        header_value(&m.subject),
         rfc2822_date(m.time),
     )
 }
 
 fn fmt_addr(name: &str, addr: &str) -> String {
     if name.is_empty() {
-        addr.to_string()
+        header_value(addr)
     } else {
-        format!("{name} <{addr}>")
+        format!("{} <{}>", header_value(name), header_value(addr))
     }
 }
 
@@ -821,7 +772,11 @@ fn unquote(s: &str) -> String {
 }
 
 fn q(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    format!("\"{}\"", header_value(s).replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn header_value(value: &str) -> String {
+    value.replace(['\r', '\n', '\0'], " ")
 }
 fn nstr(s: &str) -> String {
     if s.is_empty() {

@@ -17,19 +17,18 @@ clap = { version = "4.6.6", features = ["derive"] }
 directories = "6.0.0"
 getrandom = "0.3"
 hex = "0.4.3"
-imap-codec = "1.0.0"
 mail-parser = "0.11.6"
 open = "5.4.1"
-pgp = "0.20.0"
-proton-srp = "0.8.2"
+pgp = "0.21.1"
+proton-srp = "0.8.4"
 rand = "0.8"
 rcgen = "0.14.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies"] }
 rpassword = "7.5.4"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.157"
 thiserror = "2.0.20"
-tokio = { version = "1.53.1", features = ["full"] }
+tokio = { version = "1.54.2", features = ["full"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "logging", "tls12"] }
-url = "2.5.8"
+url = "2.5.9"
 zeroize = "1.9.0"

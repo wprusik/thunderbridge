@@ -11,6 +11,7 @@
 //! `persist` callback so the on-disk session stays in sync.
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use reqwest::{header, Client as HttpClient, RequestBuilder};
 use serde::de::DeserializeOwned;
@@ -26,24 +27,34 @@ const USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
 
 /// Human-verification headers to attach to a request on resubmission.
-#[derive(Debug, Clone)]
 pub struct HvHeaders {
     pub token: String,
     pub token_type: String,
 }
 
+impl Drop for HvHeaders {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.token);
+    }
+}
+
 /// Human-verification challenge parsed from a `9001` response.
-#[derive(Debug, Clone)]
 pub struct HumanVerification {
     pub methods: Vec<String>,
     pub token: String,
 }
 
+impl std::fmt::Debug for HumanVerification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HumanVerification").finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
-    #[error("[{code}] {message}")]
-    Api { code: i64, message: String },
-    #[error("human verification required (methods: {:?})", .0.methods)]
+    #[error("Proton API returned code {code}")]
+    Api { code: i64 },
+    #[error("human verification required")]
     HumanVerification(HumanVerification),
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
@@ -64,7 +75,7 @@ struct AuthState {
 
 /// Callback invoked with `(uid, access_token, refresh_token)` after a token rotation, so
 /// the caller can persist the rotated (single-use) refresh token to disk.
-type PersistFn = dyn Fn(&str, &str, &str) + Send + Sync;
+type PersistFn = dyn Fn(&str, &str, &str) -> Result<(), ApiError> + Send + Sync;
 
 /// ProtonMail API client carrying the authentication state.
 pub struct Client {
@@ -81,6 +92,10 @@ impl Client {
         let http = HttpClient::builder()
             .cookie_store(true)
             .user_agent(USER_AGENT)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(45))
+            .https_only(true)
             .build()?;
         Ok(Self {
             http,
@@ -97,10 +112,6 @@ impl Client {
         a.access_token = Some(access_token);
     }
 
-    pub fn set_uid(&self, uid: String) {
-        self.auth.lock().unwrap().uid = Some(uid);
-    }
-
     /// Stores the refresh token so the transport can auto-renew the access token on 401.
     pub fn set_refresh_token(&self, refresh_token: String) {
         self.auth.lock().unwrap().refresh_token = Some(refresh_token);
@@ -109,7 +120,7 @@ impl Client {
     /// Registers a callback that persists rotated tokens (uid, access, refresh) to disk.
     pub fn set_persist<F>(&self, f: F)
     where
-        F: Fn(&str, &str, &str) + Send + Sync + 'static,
+        F: Fn(&str, &str, &str) -> Result<(), ApiError> + Send + Sync + 'static,
     {
         *self.persist.lock().unwrap() = Some(Box::new(f));
     }
@@ -129,12 +140,14 @@ impl Client {
             .header(header::ACCEPT, "application/json")
     }
 
-    fn decorate(&self, rb: RequestBuilder, hv: Option<&HvHeaders>) -> RequestBuilder {
+    fn decorate(
+        &self,
+        rb: RequestBuilder,
+        uid: Option<&str>,
+        token: Option<&str>,
+        hv: Option<&HvHeaders>,
+    ) -> RequestBuilder {
         let mut rb = self.base_headers(rb);
-        let (uid, token) = {
-            let a = self.auth.lock().unwrap();
-            (a.uid.clone(), a.access_token.clone())
-        };
         if let Some(uid) = uid {
             rb = rb.header("X-Pm-Uid", uid);
         }
@@ -189,8 +202,11 @@ impl Client {
                 ApiError::Other("request body not cloneable for auth retry".to_string())
             })?;
             // Capture the token this attempt uses, so a concurrent refresh can be detected.
-            let used_token = self.auth.lock().unwrap().access_token.clone();
-            let value = self.send_raw(self.decorate(req, hv)).await?;
+            let (uid, used_token) = {
+                let auth = self.auth.lock().unwrap();
+                (auth.uid.clone(), auth.access_token.clone())
+            };
+            let value = self.send_raw(self.decorate(req, uid.as_deref(), used_token.as_deref(), hv)).await?;
 
             let code = value.get("Code").and_then(Value::as_i64);
             match code {
@@ -199,14 +215,7 @@ impl Client {
                     // fall through to retry with the fresh token
                 }
                 Some(9001) => return Err(ApiError::HumanVerification(parse_hv(&value))),
-                Some(c) if c != 1000 && c != 1001 => {
-                    let message = value
-                        .get("Error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown error")
-                        .to_string();
-                    return Err(ApiError::Api { code: c, message });
-                }
+                Some(c) if c != 1000 && c != 1001 => return Err(ApiError::Api { code: c }),
                 _ => return Ok(serde_json::from_value(value)?),
             }
         }
@@ -217,11 +226,33 @@ impl Client {
 
     /// Sends one request and parses the JSON body (no auth-retry logic).
     async fn send_raw(&self, rb: RequestBuilder) -> Result<Value, ApiError> {
-        let resp = rb.send().await?;
-        let text = resp.text().await?;
-        serde_json::from_str(&text).map_err(|e| {
-            ApiError::Other(format!("invalid JSON response: {e}; body={}", truncate(&text)))
-        })
+        const MAX_RESPONSE: usize = 32 * 1024 * 1024;
+        let mut response = rb.send().await?;
+        if response.status().is_redirection() {
+            return Err(ApiError::Other("unexpected redirect from Proton".into()));
+        }
+        let status = response.status();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > MAX_RESPONSE.saturating_sub(bytes.len()) {
+                return Err(ApiError::Other("Proton response exceeds size limit".into()));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let value: Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(_) if status == reqwest::StatusCode::UNAUTHORIZED => {
+                serde_json::json!({"Code": 401})
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if !status.is_success() && value.get("Code").and_then(Value::as_i64).is_none() {
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Ok(serde_json::json!({"Code": 401}));
+            }
+            return Err(ApiError::Other(format!("Proton HTTP status {}", status.as_u16())));
+        }
+        Ok(value)
     }
 
     /// Renews the access token via the stored refresh token. Serialized by `refresh_lock`;
@@ -255,7 +286,7 @@ impl Client {
             a.refresh_token = Some(new_refresh.clone());
         }
         if let Some(f) = self.persist.lock().unwrap().as_ref() {
-            f(&auth.uid, &auth.access_token, &new_refresh);
+            f(&auth.uid, &auth.access_token, &new_refresh)?;
         }
         Ok(())
     }
@@ -293,12 +324,7 @@ impl Client {
             && code != 1000
             && code != 1001
         {
-            let message = value
-                .get("Error")
-                .and_then(Value::as_str)
-                .unwrap_or("refresh failed")
-                .to_string();
-            return Err(ApiError::Api { code, message });
+            return Err(ApiError::Api { code });
         }
         Ok(serde_json::from_value(value)?)
     }
@@ -321,13 +347,4 @@ fn parse_hv(value: &Value) -> HumanVerification {
         .unwrap_or_default()
         .to_string();
     HumanVerification { methods, token }
-}
-
-fn truncate(s: &str) -> String {
-    let t: String = s.chars().take(300).collect();
-    if t.len() < s.len() {
-        format!("{t}…")
-    } else {
-        t
-    }
 }

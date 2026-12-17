@@ -6,6 +6,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::state;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct FolderUids {
     /// Highest UID assigned in this folder.
@@ -22,29 +24,29 @@ pub struct UidStore {
     pub folders: HashMap<String, FolderUids>,
 }
 
-fn path() -> Option<std::path::PathBuf> {
-    let dirs = directories::ProjectDirs::from("", "", "thunderbridge")?;
-    let dir = dirs.config_dir().to_path_buf();
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join("uidmap.json"))
-}
-
 impl UidStore {
-    pub fn load() -> Self {
-        let Some(p) = path() else {
-            return Self::default();
-        };
-        match std::fs::read_to_string(&p) {
-            Ok(s) if !s.trim().is_empty() => serde_json::from_str(&s).unwrap_or_default(),
-            _ => Self::default(),
+    pub fn load(account: Option<&str>) -> anyhow::Result<Self> {
+        let dir = state::dir()?;
+        if let Some(account) = account {
+            let maps = read_account_maps(&dir.join("account-uids.json"))?;
+            return Ok(maps.into_iter().find(|(name, _)| name == account)
+                .map(|(_, map)| map).unwrap_or_default());
         }
+        read_optional(&dir.join("uidmap.json"))
     }
 
-    pub fn save(&self) {
-        if let Some(p) = path()
-            && let Ok(s) = serde_json::to_string(self) {
-                let _ = std::fs::write(&p, s);
-            }
+    pub fn save(&self, account: Option<&str>) -> anyhow::Result<()> {
+        let dir = state::dir()?;
+        let _lock = state::lock(&dir.join("uidmap.lock"))?;
+        if let Some(account) = account {
+            let path = dir.join("account-uids.json");
+            let maps = read_account_maps(&path)?;
+            let mut updated: HashMap<&str, &Self> = maps.iter()
+                .map(|(name, map)| (name.as_str(), map)).collect();
+            updated.insert(account, self);
+            return Ok(state::write(&path, &serde_json::to_vec(&updated)?)?);
+        }
+        Ok(state::write(&dir.join("uidmap.json"), &serde_json::to_vec(self)?)?)
     }
 
     /// Returns a folder's UIDVALIDITY (deterministically assigned on first call).
@@ -73,6 +75,18 @@ impl UidStore {
 
     pub fn uidnext(&self, label: &str) -> u32 {
         self.folders.get(label).map(|f| f.next + 1).unwrap_or(1)
+    }
+}
+
+fn read_account_maps(path: &std::path::Path) -> anyhow::Result<HashMap<String, UidStore>> {
+    read_optional(path)
+}
+
+fn read_optional<T: Default + serde::de::DeserializeOwned>(path: &std::path::Path) -> anyhow::Result<T> {
+    match std::fs::read(path) {
+        Ok(data) => Ok(serde_json::from_slice(&data)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e.into()),
     }
 }
 

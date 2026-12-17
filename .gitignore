@@ -1,9 +1,19 @@
 # Rust build output
 /target
+/desktop/**/bin
+/desktop/**/obj
 
 # Local session & runtime state (contains encrypted credentials and per-account data)
 sessions.json
 uidmap.json
+account-uids.json
+tls-identity.json
+desktop.json
+desktop-worker.lock
+sessions.lock
+tls.lock
+uidmap.lock
+.thunderbridge-*.tmp
 
 # Self-signed TLS material
 *.der

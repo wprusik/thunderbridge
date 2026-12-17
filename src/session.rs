@@ -1,71 +1,67 @@
-//! Opens a stored session: load from store -> refresh access token -> persist
-//! rotation -> fetch user/addresses/key-salts -> unlock the PGP keyring.
-//! The IMAP/SMTP servers use this to obtain a ready-to-use Proton context.
+//! One authenticated Proton session and refresh chain per listening account.
+use std::sync::Arc;
 
-use crate::proton::crypto::Keyring;
-use crate::proton::mail::Address;
 use crate::proton::Client;
-use crate::store::{self, CachedSession};
+use crate::proton::crypto::{Keyring, PgpPassphrases};
+use crate::proton::mail::Address;
+use crate::store::{self, CachedSession, SessionKey};
 
-#[allow(dead_code)] // cached/bridge_password kept for future reuse
 pub struct Session {
     pub client: Client,
     pub keyring: Keyring,
     pub addresses: Vec<Address>,
-    pub cached: CachedSession,
-    pub bridge_password: String,
+}
+
+#[derive(Default)]
+pub struct SessionSlot {
+    active: tokio::sync::Mutex<Option<(Arc<SessionKey>, Arc<Session>)>>,
+}
+
+impl SessionSlot {
+    pub async fn open(&self, username: &str, password: &str) -> anyhow::Result<Arc<Session>> {
+        let mut active = self.active.lock().await;
+        // A cached session never bypasses verification against the stored bridge password.
+        let (cached, key) = store::load(username, password)?;
+        if let Some((existing_key, session)) = active.as_ref()
+            && **existing_key == *key
+        {
+            return Ok(Arc::clone(session));
+        }
+
+        let session = Arc::new(Session::open(username, cached, Arc::clone(&key)).await?);
+        *active = Some((key, Arc::clone(&session)));
+        Ok(session)
+    }
 }
 
 impl Session {
-    /// Opens the stored session with the bridge password and makes it mail-ready.
-    pub async fn open(username: &str, bridge_password: &str) -> anyhow::Result<Session> {
-        let mut cached = store::load(username, bridge_password)?;
+    async fn open(
+        username: &str,
+        cached: CachedSession,
+        key: Arc<SessionKey>,
+    ) -> anyhow::Result<Self> {
+        let client = Client::new()?;
+        client.set_session(cached.uid.clone(), cached.access_token.clone());
+        client.set_refresh_token(cached.refresh_token.clone());
 
-        let mut client = Client::new()?;
-
-        // Refresh for a fresh, full-scope access token (required by the sensitive
-        // /keys/salts endpoint). Persist the rotated tokens.
-        let auth = client
-            .auth_refresh(&cached.uid, &cached.refresh_token)
-            .await?;
-        cached.uid = auth.uid.clone();
-        cached.access_token = auth.access_token.clone();
-        if !auth.refresh_token.is_empty() {
-            cached.refresh_token = auth.refresh_token.clone();
-        }
-        store::save_with_password(username, &cached, bridge_password)?;
-
-        // Persist rotated tokens whenever the transport auto-refreshes mid-session, so the
-        // on-disk refresh token (single-use) never falls behind the in-memory one.
         let persist_user = username.to_string();
-        let persist_pw = bridge_password.to_string();
+        let persist_key = Arc::clone(&key);
         client.set_persist(move |uid, access, refresh| {
-            if let Ok(mut c) = store::load(&persist_user, &persist_pw) {
-                c.uid = uid.to_string();
-                c.access_token = access.to_string();
-                if !refresh.is_empty() {
-                    c.refresh_token = refresh.to_string();
-                }
-                let _ = store::save_with_password(&persist_user, &c, &persist_pw);
-            }
+            store::rotate(&persist_user, &persist_key, uid, access, refresh)
+                .map_err(|_| crate::proton::client::ApiError::Other("could not update the stored session".into()))
         });
 
         let user = client.get_current_user().await?;
         let addresses = client.list_addresses().await?;
-        // Salts were captured at login time (they can't be re-fetched after refresh
-        // because that endpoint needs the short-lived post-login password scope).
-        let salts = crate::proton::mail::key_salts_from_value(&cached.key_salts)?;
-        if salts.is_empty() {
-            anyhow::bail!("no stored key salts — run `auth` again (captcha)");
-        }
-        let keyring = Keyring::unlock(&user, &addresses, &salts, &cached.mailbox_password)?;
-
-        Ok(Session {
-            client,
-            keyring,
-            addresses,
-            cached,
-            bridge_password: bridge_password.to_string(),
-        })
+        let keyring = if let Some(password) = &cached.mailbox_password {
+            let salts = crate::proton::mail::key_salts_from_value(&cached.key_salts)?;
+            let passphrases = PgpPassphrases::from_mailbox_password(&salts, password)?;
+            let keys = Keyring::unlock(&user, &addresses, &passphrases)?;
+            store::migrate_unlock(username, &key, passphrases)?;
+            keys
+        } else {
+            Keyring::unlock(&user, &addresses, &cached.key_passphrases)?
+        };
+        Ok(Self { client, keyring, addresses })
     }
 }

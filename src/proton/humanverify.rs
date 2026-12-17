@@ -1,143 +1,150 @@
-//! Human-verification (9001) resolution.
-//!
-//! Preferred order is email/sms (browserless, reliable); otherwise CAPTCHA. For CAPTCHA
-//! the user solves the challenge in the browser on `verify.proton.me`; a userscript
-//! captures the solved token and POSTs it back to a local listener (no copy-paste). If
-//! the userscript is not installed, the token can be pasted manually into the terminal.
-//! For email/sms the 6-digit code method is used.
-
-use std::io::{self, Write};
+//! One interactive human verification challenge for the current sign-in.
+use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::StatusCode;
 use axum::routing::post;
 use axum::Router;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{Mutex, oneshot};
 
-use super::client::{ApiError, Client, HumanVerification, HvHeaders};
+use super::client::{ApiError, HumanVerification, HvHeaders};
 
-/// Local port where the userscript POSTs the solved captcha token.
-pub const CAPTURE_PORT: u16 = 8722;
+const TOKEN_LIMIT: usize = 8192;
+const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// Runs the appropriate HV flow for the offered methods and returns the retry headers.
-pub async fn resolve(
-    _client: &Client,
-    hv: &HumanVerification,
-) -> Result<HvHeaders, ApiError> {
-    println!("\n⚠  Proton requires human verification.");
-    println!("   Offered methods: {:?}", hv.methods);
-
-    // Prefer email/sms over captcha: browserless and reliable.
-    if let Some(method) = hv.methods.iter().find(|m| *m == "email" || *m == "sms") {
-        return code_flow(method);
-    }
-    if hv.methods.iter().any(|m| m == "captcha") {
-        return captcha_flow(&hv.token).await;
-    }
-    Err(ApiError::Other(format!(
-        "no automatable HV method for this account: {:?}",
-        hv.methods
-    )))
+pub enum Challenge<'a> {
+    Code(&'a str),
+    Captcha(&'a str),
 }
 
-/// email/sms: take the 6-digit code Proton sent and use it as the HV token.
-fn code_flow(method: &str) -> Result<HvHeaders, ApiError> {
-    println!(
-        "   Proton sent a verification code to your account's {}.",
-        if method == "email" { "email address" } else { "phone number" }
-    );
-    print!("   Enter the 6-digit code: ");
-    io::stdout().flush().ok();
-    let mut code = String::new();
-    io::stdin()
-        .read_line(&mut code)
-        .map_err(|e| ApiError::Other(format!("stdin read failed: {e}")))?;
-    let code = code.trim().to_string();
-    if code.is_empty() {
-        return Err(ApiError::Other("empty code".to_string()));
+pub fn challenge(hv: &HumanVerification) -> Result<Challenge<'_>, ApiError> {
+    if let Some(method) = hv.methods.iter().find(|m| *m == "email" || *m == "sms") {
+        return Ok(Challenge::Code(method));
     }
-    Ok(HvHeaders {
-        token: code,
-        token_type: method.to_string(),
-    })
+    if hv.methods.iter().any(|m| m == "captcha") && valid_token(&hv.token) {
+        return Ok(Challenge::Captcha(&hv.token));
+    }
+    Err(ApiError::Other("Proton offered no supported human verification method".into()))
+}
+
+pub fn headers(method: &str, value: &str) -> anyhow::Result<HvHeaders> {
+    let value = value.trim();
+    let valid = if method == "captcha" {
+        valid_token(value)
+    } else {
+        value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    anyhow::ensure!(valid, "invalid or missing Proton verification response");
+    Ok(HvHeaders { token: value.to_string(), token_type: method.to_string() })
 }
 
 type TokenSink = Arc<Mutex<Option<oneshot::Sender<String>>>>;
 
-/// CAPTCHA: the user solves the captcha MANUALLY in the browser. The solved token is
-/// automatically POSTed to 127.0.0.1:CAPTURE_PORT by the userscript running on
-/// `verify.proton.me`, so no copy-paste is needed. Without the userscript the token can
-/// be pasted manually into the terminal. No automated solving — the proof of humanity
-/// is provided only by the user.
-async fn captcha_flow(hv_token: &str) -> Result<HvHeaders, ApiError> {
-    let url = format!("https://verify.proton.me/?methods=captcha&embed=1&token={hv_token}");
+pub struct Captcha {
+    pub url: url::Url,
+    result: oneshot::Receiver<String>,
+    server: Option<tokio::task::JoinHandle<()>>,
+}
 
-    // Local listener the userscript will POST the token to automatically.
-    let (tx, rx) = oneshot::channel::<String>();
-    let sink: TokenSink = Arc::new(Mutex::new(Some(tx)));
-    let app = Router::new()
-        .route("/token", post(recv_token))
-        .with_state(sink);
-
-    let server = match tokio::net::TcpListener::bind(("127.0.0.1", CAPTURE_PORT)).await {
-        Ok(listener) => Some(tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        })),
-        Err(e) => {
-            println!("   (could not start local listener: {e} — manual paste only)");
+impl Captcha {
+    pub async fn start(token: &str) -> anyhow::Result<Self> {
+        let mut secret = [0; 16];
+        getrandom::fill(&mut secret).map_err(|_| anyhow::anyhow!("could not initialize verification"))?;
+        let secret = hex::encode(secret);
+        let mut url = url::Url::parse("https://verify.proton.me/")?;
+        url.query_pairs_mut().append_pair("methods", "captcha").append_pair("embed", "1")
+            .append_pair("token", token);
+        let (sender, result) = oneshot::channel();
+        let server = if let Ok(listener) = crate::transport::listen(0).await {
+            let port = listener.local_addr()?.port();
+            url.set_fragment(Some(&format!("thunderbridge={secret}&port={port}")));
+            let router = Router::new()
+                .route(&format!("/token/{secret}"), post(receive_token))
+                .layer(DefaultBodyLimit::max(TOKEN_LIMIT))
+                .with_state(Arc::new(Mutex::new(Some(sender))));
+            Some(tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            }))
+        } else {
+            // The browser gets no callback address if a loopback socket is unavailable.
             None
+        };
+        Ok(Self { url, result, server })
+    }
+
+    pub async fn wait(
+        mut self,
+        manual: impl std::future::Future<Output = anyhow::Result<String>>,
+    ) -> anyhow::Result<HvHeaders> {
+        tokio::time::timeout(CHALLENGE_TIMEOUT, async {
+            let response = if self.server.is_some() {
+                tokio::select! {
+                    from_browser = &mut self.result => from_browser?,
+                    from_keyboard = manual => from_keyboard?,
+                }
+            } else {
+                manual.await?
+            };
+            let response = zeroize::Zeroizing::new(response);
+            headers("captcha", &response)
+        }).await.map_err(|_| anyhow::anyhow!("Proton verification timed out"))?
+    }
+}
+
+impl Drop for Captcha {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.abort();
         }
-    };
-
-    println!("\n   Proton captcha — solve it in the browser. Opening the page:");
-    println!("   {url}");
-    if let Err(e) = open::that(&url) {
-        println!("   (could not open automatically: {e} — open the URL manually)");
     }
-    println!();
-    println!("   Solve the CAPTCHA. If the userscript is installed the token arrives");
-    println!("   AUTOMATICALLY — just wait. (Otherwise paste the solved token here and");
-    println!("   press Enter.)");
-    print!("   > ");
-    io::stdout().flush().ok();
-
-    // The token arrives either from the userscript (local POST) or manually (stdin).
-    let token = tokio::select! {
-        auto = rx => auto.ok(),
-        manual = read_line_async() => manual.ok().map(|s| s.trim().to_string()),
-    };
-
-    if let Some(s) = server {
-        s.abort();
-    }
-
-    let token = token.unwrap_or_default();
-    if token.trim().is_empty() {
-        return Err(ApiError::Other(
-            "captcha cancelled (empty token)".to_string(),
-        ));
-    }
-    println!("   ✓ captcha token received");
-    Ok(HvHeaders {
-        token: token.trim().to_string(),
-        token_type: "captcha".to_string(),
-    })
 }
 
-/// Passes the token received from the userscript to the channel.
-async fn recv_token(State(sink): State<TokenSink>, body: String) -> &'static str {
-    if let Some(tx) = sink.lock().await.take() {
-        let _ = tx.send(body);
-    }
-    "ok"
+fn valid_token(value: &str) -> bool {
+    !value.is_empty() && value.len() <= TOKEN_LIMIT && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-async fn read_line_async() -> Result<String, ApiError> {
-    tokio::task::spawn_blocking(|| {
-        let mut s = String::new();
-        io::stdin().read_line(&mut s).map(|_| s)
-    })
-    .await
-    .map_err(|e| ApiError::Other(format!("join error: {e}")))?
-    .map_err(|e| ApiError::Other(format!("stdin read failed: {e}")))
+async fn receive_token(State(sink): State<TokenSink>, body: String) -> StatusCode {
+    if !valid_token(body.trim()) {
+        return StatusCode::BAD_REQUEST;
+    }
+    let Some(sender) = sink.lock().await.take() else {
+        return StatusCode::GONE;
+    };
+    if sender.send(body).is_ok() { StatusCode::NO_CONTENT } else { StatusCode::GONE }
+}
+
+/// A plain thread can wait for user input without keeping the Tokio runtime alive
+/// if the browser supplies the token first.
+pub async fn read_async<R: Send + 'static>(
+    receive: impl FnOnce() -> R + Send + 'static,
+) -> io::Result<R> {
+    let (sender, receiver) = oneshot::channel();
+    std::thread::Builder::new().name("thunderbridge-input".into()).spawn(move || {
+        let _ = sender.send(receive());
+    })?;
+    receiver.await.map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn verification_page_encodes_the_challenge_as_a_single_parameter() {
+        let captcha = Captcha::start("sample&embed=other").await.unwrap();
+        assert_eq!(captcha.url.host_str(), Some("verify.proton.me"));
+        let params: std::collections::HashMap<_, _> = captcha.url.query_pairs().collect();
+        assert_eq!(params["token"], "sample&embed=other");
+        assert_eq!(params["embed"], "1");
+        assert!(captcha.url.fragment().unwrap().starts_with("thunderbridge="));
+    }
+
+    #[test]
+    fn rejects_empty_or_malformed_verification_responses() {
+        assert!(headers("email", "123456").is_ok());
+        assert!(headers("sms", "").is_err());
+        assert!(headers("captcha", "two\nlines").is_err());
+    }
 }

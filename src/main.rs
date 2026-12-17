@@ -4,30 +4,39 @@
 //! a CAPTCHA (browser) or an email/sms code, stores the session encrypted on disk, and
 //! prints the bridge password to enter into Thunderbird.
 
+mod desktop;
 mod imap;
 mod proton;
 mod session;
 mod smtp;
+mod state;
 mod store;
 mod tls;
+mod transport;
 mod uidmap;
 
-use std::io::{self, Write};
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-
-use proton::client::ApiError;
-use proton::{humanverify, Client};
 
 #[derive(Parser)]
 #[command(name = "thunderbridge", about = "ProtonMail ↔ Thunderbird bridge")]
 struct Cli {
+    /// Override the directory for session, UID and TLS state (absolute path).
+    #[arg(long, global = true)]
+    state_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Sign in using the desktop client's private JSON pipe.
+    #[command(hide = true)]
+    DesktopAuth { username: String },
+    /// Run enabled desktop accounts over TLS until the parent closes the pipe.
+    #[command(hide = true)]
+    DesktopServe { config: PathBuf },
     /// Log in to a ProtonMail account and save the session.
     Auth {
         /// ProtonMail username (the part before @ in the email).
@@ -87,7 +96,25 @@ enum Command {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let result = match cli.command {
+    let json_output = matches!(cli.command, Command::DesktopAuth { .. } | Command::DesktopServe { .. });
+    let result = run(cli).await;
+    if let Err(error) = result {
+        if json_output {
+            let _ = desktop::emit(serde_json::json!({"type": "error", "message": error.to_string()}));
+        } else {
+            eprintln!("\nerror: {error}");
+        }
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
+    if let Some(path) = cli.state_dir {
+        state::set_dir(path)?;
+    }
+    match cli.command {
+        Command::DesktopAuth { username } => desktop::auth(&username).await,
+        Command::DesktopServe { config } => desktop::serve(&config).await,
         Command::Auth { username } => cmd_auth(&username).await,
         Command::Status => cmd_status(),
         Command::Logout { username } => cmd_logout(&username),
@@ -100,14 +127,10 @@ async fn main() {
             tls,
             imaps_port,
             smtps_port,
-        } => run_serve(username, imap_port, smtp_port, tls, imaps_port, smtps_port).await,
+        } => desktop::console_serve(username, imap_port, smtp_port, tls.then_some((imaps_port, smtps_port))).await,
         Command::InstallService { username, tls } => cmd_install_service(&username, tls),
         Command::TrustThunderbird => cmd_trust_thunderbird(),
         Command::ExportCert { out } => cmd_export_cert(out),
-    };
-    if let Err(e) = result {
-        eprintln!("\nerror: {e}");
-        std::process::exit(1);
     }
 }
 
@@ -257,111 +280,16 @@ fn thunderbird_profiles() -> Vec<std::path::PathBuf> {
     profiles
 }
 
-/// Runs IMAP + SMTP (plaintext + optional TLS) concurrently.
-async fn run_serve(
-    username: String,
-    imap_port: u16,
-    smtp_port: u16,
-    tls: bool,
-    imaps_port: u16,
-    smtps_port: u16,
-) -> anyhow::Result<()> {
-    let mut tasks: Vec<tokio::task::JoinHandle<anyhow::Result<()>>> = Vec::new();
-    {
-        let u = username.clone();
-        tasks.push(tokio::spawn(async move { imap::serve(u, imap_port).await }));
-    }
-    {
-        let u = username.clone();
-        tasks.push(tokio::spawn(async move { smtp::serve(u, smtp_port).await }));
-    }
-    if tls {
-        let acceptor = tls::acceptor()?;
-        {
-            let (u, acc) = (username.clone(), acceptor.clone());
-            tasks.push(tokio::spawn(async move {
-                imap::serve_tls(u, imaps_port, acc).await
-            }));
-        }
-        {
-            let (u, acc) = (username.clone(), acceptor.clone());
-            tasks.push(tokio::spawn(async move {
-                smtp::serve_tls(u, smtps_port, acc).await
-            }));
-        }
-    }
-    // Stop on the first error/exit.
-    for t in tasks {
-        t.await??;
-    }
-    Ok(())
-}
-
-fn prompt_line(label: &str) -> anyhow::Result<String> {
-    print!("{label}");
-    io::stdout().flush()?;
-    let mut s = String::new();
-    io::stdin().read_line(&mut s)?;
-    Ok(s.trim().to_string())
-}
-
 async fn cmd_auth(username: &str) -> anyhow::Result<()> {
-    let mut client = Client::new()?;
-
-    let password = rpassword::prompt_password("Password: ")?;
-
-    // Prepare the SRP proof.
-    let prepared = client.prepare_auth(username, &password).await?;
-
-    // Send /auth; on 9001, resolve human-verification and retry once.
-    let auth = match client.submit_auth(&prepared, None).await {
-        Ok(auth) => auth,
-        Err(ApiError::HumanVerification(hv)) => {
-            let headers = humanverify::resolve(&client, &hv).await?;
-            client.submit_auth(&prepared, Some(&headers)).await?
-        }
-        Err(e) => return Err(e.into()),
-    };
-
-    // Second factor (TOTP).
-    if auth.two_factor.enabled != 0 {
-        if auth.two_factor.totp != 1 {
-            anyhow::bail!("only TOTP 2FA is supported");
-        }
-        let code = prompt_line("2FA TOTP code: ")?;
-        client.auth_totp(&code).await?;
-    }
-
-    // Mailbox password: the login password in single-password mode, asked separately
-    // in two-password mode.
-    let mailbox_password = if auth.password_mode == 1 {
-        password.clone()
-    } else {
-        rpassword::prompt_password("Mailbox password: ")?
-    };
-
-    // Fetch the key salts (needed to unlock keys later); if it fails, still save the session.
-    let mut session =
-        store::CachedSession::from_auth(&auth, password.clone(), mailbox_password);
-    match client
-        .get_json::<serde_json::Value>("/keys/salts")
-        .await
-    {
-        Ok(v) => session.key_salts = v,
-        Err(e) => eprintln!("warning: could not fetch key salts ({e}); will retry later"),
-    }
-
-    let bridge_password = store::encrypt_and_save(username, &session)?;
-
+    let password = zeroize::Zeroizing::new(desktop::authenticate(username, desktop::AuthUi::Console).await?);
     println!("\n✓ Login successful. Session saved encrypted.");
     println!("\n  Bridge password (enter this in Thunderbird, NOT your real Proton password):");
-    println!("      {bridge_password}");
+    println!("      {}", password.as_str());
     println!("\n  Thunderbird settings (once the servers are running):");
     println!("      IMAP  127.0.0.1:1143   user: {username}   password: bridge password");
     println!("      SMTP  127.0.0.1:1025   user: {username}   password: bridge password");
     Ok(())
 }
-
 fn cmd_status() -> anyhow::Result<()> {
     let users = store::list_usernames()?;
     if users.is_empty() {
