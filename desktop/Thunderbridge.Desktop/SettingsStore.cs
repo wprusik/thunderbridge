@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 
 namespace Thunderbridge.Desktop;
 
-internal sealed record BridgeAccount(string Username, int ImapPort, int SmtpPort, bool Enabled, string? ProtectedPassword);
+internal sealed record BridgeAccount(string Username, int ImapPort, int SmtpPort, bool Enabled, string? ProtectedPassword, bool UseTls = true);
 internal sealed record BridgeSettings(List<BridgeAccount> Accounts);
 
 internal sealed partial class SettingsStore(string stateDirectory)

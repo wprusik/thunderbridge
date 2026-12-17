@@ -26,6 +26,9 @@ try
     var bob = SettingsStore.NextAccount("bob", [alice]);
     Check(bob.ImapPort == 1994 && bob.SmtpPort == 1466, "A second account gets a free port pair");
     Check(bob.Enabled, "New accounts are enabled");
+    Check(bob.UseTls, "New accounts default to SSL/TLS");
+    File.WriteAllText(file.SettingsPath, "{\"accounts\":[{\"username\":\"alice\",\"imap_port\":1993,\"smtp_port\":1465,\"enabled\":true}]}");
+    Check(file.Load().Accounts[0].UseTls, "Legacy account settings keep SSL/TLS");
     Reject(() => file.Save(new([alice, alice with { Username = "ALICE" }])), "Case-insensitive duplicates");
     Reject(() => file.Save(new([alice, bob with { SmtpPort = alice.ImapPort }])), "Cross-protocol collisions");
     Reject(() => file.Save(new([alice with { ImapPort = 0 }])), "Invalid port");
@@ -33,10 +36,11 @@ try
 
     var secret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
     alice = alice with { ProtectedPassword = UserSecret.Protect(secret) };
-    file.Save(new([alice, bob with { Enabled = false }]));
+    file.Save(new([alice, bob with { Enabled = false, UseTls = false }]));
     Check(!File.ReadAllText(file.SettingsPath).Contains(secret), "No plaintext password in settings");
     Check(UserSecret.Unprotect(file.Load().Accounts[0].ProtectedPassword!) == secret, "DPAPI round trip");
     Check(!file.Load().Accounts[1].Enabled, "Disabled account stays disabled");
+    Check(!file.Load().Accounts[1].UseTls && file.Load().Accounts[0].UseTls, "Connection security is saved per account");
     Check(!Directory.EnumerateFiles(root, "*.tmp").Any(), "Settings leave no temporary files");
     Check(BridgeProcess.IsVerificationUrl("https://verify.proton.me/start"), "Proton verification URL accepted");
     Check(!BridgeProcess.IsVerificationUrl("https://verify.proton.me.example.com/start"), "Only the exact Proton host is allowed");
@@ -45,6 +49,9 @@ try
     Check(!BridgeProcess.IsVerificationUrl("https://verify.proton.me:8443/start"), "Unexpected verification port rejected");
     Check(BridgeEvent.Parse("{\"type\":\"captcha\",\"url\":\"https://verify.proton.me/start\"}").Type == "captcha", "Login event decoded");
     Check(WindowsService.Dispatch(["--invalid"]) == 87, "Unknown service arguments rejected");
+    Check(WindowsService.ImageSupportsConnectionSettings("\"C:\\Program Files\\Thunderbridge\\Thunderbridge.Service.exe\" --service-run-v2 S-1 \"C:\\state\""), "Updated service supports account connection settings");
+    Check(!WindowsService.ImageSupportsConnectionSettings("\"C:\\Program Files\\Thunderbridge\\Thunderbridge.Service.exe\" --service-run S-1 \"C:\\state --service-run-v2 test\""), "Legacy service requires an update for non-TLS accounts");
+    Check(!WindowsService.ImageSupportsConnectionSettings(""), "An empty service image declares no connection settings");
     _ = WindowsService.Query();
     Check(true, "Service metadata query works without elevation");
     await TestAuthPromptTransitionsAsync(root);
@@ -143,6 +150,15 @@ static async Task TestListenersAsync(string core, string directory, SettingsStor
     }
     foreach (var port in ports.Take(4)) CheckFree(port);
 
+    store.Save(new([alice, bob with { UseTls = false }]));
+    await using (var worker = await BridgeWorker.StartAsync(core, directory, deadline.Token))
+    {
+        await CheckGreeting(alice.ImapPort, "* OK", "A1 LOGOUT", "* BYE");
+        await CheckGreeting(alice.SmtpPort, "220", "QUIT", "221");
+        await CheckGreeting(bob.ImapPort, "* OK", "A1 LOGOUT", "* BYE", useTls: false);
+        await CheckGreeting(bob.SmtpPort, "220", "QUIT", "221", useTls: false);
+    }
+
     store.Save(new([alice, bob with { Enabled = false }]));
     await using (var worker = await BridgeWorker.StartAsync(core, directory, deadline.Token))
     {
@@ -151,18 +167,37 @@ static async Task TestListenersAsync(string core, string directory, SettingsStor
         CheckFree(bob.SmtpPort);
     }
 
-    async Task CheckGreeting(int port, string greeting, string command, string response)
+    File.WriteAllText(Path.Combine(directory, "tls-identity.json"), "{");
+    store.Save(new([alice with { Enabled = false }, bob with { UseTls = false }]));
+    await using (var worker = await BridgeWorker.StartAsync(core, directory, deadline.Token))
+    {
+        await CheckGreeting(bob.ImapPort, "* OK", "A1 LOGOUT", "* BYE", useTls: false);
+        await CheckGreeting(bob.SmtpPort, "220", "QUIT", "221", useTls: false);
+    }
+    Check(File.ReadAllText(Path.Combine(directory, "tls-identity.json")) == "{", "A plaintext-only setup does not touch the TLS identity");
+
+    async Task CheckGreeting(int port, string greeting, string command, string response, bool useTls = true)
     {
         using var tcp = new TcpClient();
         await tcp.ConnectAsync(IPAddress.Loopback, port, deadline.Token);
+        if (!useTls)
+        {
+            await ExchangeGreeting(tcp.GetStream(), "Plain loopback");
+            return;
+        }
         using var tls = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false, (_, remote, _, _) =>
             remote is not null && CryptographicOperations.FixedTimeEquals(remote.GetCertHash(HashAlgorithmName.SHA256), fingerprint));
         await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "127.0.0.1" }, deadline.Token);
-        using var input = new StreamReader(tls);
-        using var output = new StreamWriter(tls) { NewLine = "\r\n", AutoFlush = true };
-        Check((await input.ReadLineAsync(deadline.Token))?.StartsWith(greeting) == true, $"TLS greeting on {port}");
-        await output.WriteLineAsync(command.AsMemory(), deadline.Token);
-        Check((await input.ReadLineAsync(deadline.Token))?.StartsWith(response) == true, $"Graceful protocol logout on {port}");
+        await ExchangeGreeting(tls, "TLS");
+
+        async Task ExchangeGreeting(Stream stream, string transport)
+        {
+            using var input = new StreamReader(stream);
+            using var output = new StreamWriter(stream) { NewLine = "\r\n", AutoFlush = true };
+            Check((await input.ReadLineAsync(deadline.Token))?.StartsWith(greeting) == true, $"{transport} greeting on {port}");
+            await output.WriteLineAsync(command.AsMemory(), deadline.Token);
+            Check((await input.ReadLineAsync(deadline.Token))?.StartsWith(response) == true, $"Graceful protocol logout on {port}");
+        }
     }
 
     static void CheckFree(int port)

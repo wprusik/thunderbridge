@@ -31,6 +31,8 @@ struct Account {
     smtp_port: u16,
     #[serde(default = "enabled")]
     enabled: bool,
+    #[serde(default = "enabled")]
+    use_tls: bool,
 }
 
 fn enabled() -> bool { true }
@@ -225,13 +227,16 @@ pub async fn serve(config: &Path) -> anyhow::Result<()> {
     let lock = state::lock_file(&state_dir.join("desktop-worker.lock"))?;
     lock.try_lock().map_err(|_| anyhow::anyhow!("A bridge worker already owns this state directory."))?;
     let sessions: HashSet<_> = store::list_usernames()?.into_iter().collect();
-    let acceptor = tls::acceptor().context("Could not load the loopback TLS identity.")?;
+    let acceptor = accounts.iter().any(|account| account.use_tls)
+        .then(|| tls::acceptor().context("Could not load the loopback TLS identity."))
+        .transpose()?;
     let mut bindings = Vec::new();
     for account in accounts {
         ensure!(sessions.contains(&account.username), "An enabled account is missing its Proton session.");
+        let account_tls = acceptor.clone().filter(|_| account.use_tls);
         bindings.push(bind_account(
             account.username,
-            &[(account.imap_port, Some(acceptor.clone())), (account.smtp_port, Some(acceptor.clone()))],
+            &[(account.imap_port, account_tls.clone()), (account.smtp_port, account_tls)],
             true,
         ).await?);
     }
@@ -324,6 +329,17 @@ mod tests {
         let active = config.validate().unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].username, "owner");
+    }
+
+    #[test]
+    fn existing_accounts_keep_tls_and_other_accounts_can_opt_out() {
+        let config: Configuration = serde_json::from_value(json!({"accounts": [
+            {"username": "owner", "imap_port": 1993, "smtp_port": 1465},
+            {"username": "second", "imap_port": 2993, "smtp_port": 2465, "use_tls": false}
+        ]})).unwrap();
+        let active = config.validate().unwrap();
+        assert!(active[0].use_tls);
+        assert!(!active[1].use_tls);
     }
 
     #[test]

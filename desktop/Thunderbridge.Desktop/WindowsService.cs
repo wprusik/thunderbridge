@@ -9,7 +9,8 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Thunderbridge.Desktop;
 
-internal sealed record ServiceSnapshot(bool Installed, bool Automatic, bool Running, string? State = null);
+internal sealed record ServiceSnapshot(bool Installed, bool Automatic, bool Running, string? State = null,
+    bool SupportsConnectionSettings = false);
 
 internal static class WindowsService
 {
@@ -32,12 +33,18 @@ internal static class WindowsService
     private const uint ControlStop = 1;
     private const uint ControlShutdown = 5;
     private const uint AcceptStopAndShutdown = 5;
+    private const uint ServiceFailureActionsInfo = 2;
+    private const uint ServiceFailureActionsFlagInfo = 4;
     private const uint ServiceSidInfo = 5;
     private const uint ServiceSidEnabled = 1;
+    private const uint NoFailureAction = 0;
+    private const uint RestartService = 1;
     private const uint NoChange = uint.MaxValue;
     private const string LocalService = "NT AUTHORITY\\LocalService";
     private const string LauncherFile = "Thunderbridge.Service.exe";
     private const string CoreFile = "thunderbridge-core.exe";
+    private const string RunArgument = "--service-run-v2";
+    private const string LegacyRunArgument = "--service-run";
     private static readonly object ElevationLock = new();
 
     internal static ServiceSnapshot Query()
@@ -55,7 +62,17 @@ internal static class WindowsService
             Stopped when status.ExitCode != 0 => "The service stopped with an error.",
             _ => null
         };
-        return new(true, ReadConfig(service).StartType == StartAutomatic, status.State == Running, state);
+        var config = ReadConfig(service);
+        return new(true, config.StartType == StartAutomatic, status.State == Running, state,
+            ImageSupportsConnectionSettings(config.Image));
+    }
+
+    internal static bool ImageSupportsConnectionSettings(string image)
+    {
+        if (!image.StartsWith('"')) return false;
+        int endOfExecutable = image.IndexOf('"', 1);
+        return endOfExecutable > 1 &&
+            image.AsSpan(endOfExecutable + 1).StartsWith($" {RunArgument} ", StringComparison.Ordinal);
     }
 
     internal static async Task InstallAsync()
@@ -137,7 +154,7 @@ internal static class WindowsService
     {
         try
         {
-            if (args is ["--service-run", var runOwner, var runDirectory])
+            if (args is [RunArgument or LegacyRunArgument, var runOwner, var runDirectory])
                 return Run(ParseOwner(runOwner), ValidateStatePath(runDirectory));
 
             if (args is ["--service-admin", var operation, var adminOwner, var adminDirectory])
@@ -292,9 +309,35 @@ internal static class WindowsService
             "manual" => StartDemand,
             _ => throw new ArgumentException("Unknown service operation.")
         };
-        using var configured = Open(manager, owner, ChangeConfig);
+        using var configured = Open(manager, owner, ChangeConfig | StartAccess);
+        ConfigureRecovery(configured, startType == StartAutomatic);
         if (!ChangeServiceConfig(configured, NoChange, startType, NoChange, null, null, IntPtr.Zero,
                 null, null, null, null))
+            throw NativeError();
+    }
+
+    private static void ConfigureRecovery(ServiceHandle service, bool automatic)
+    {
+        // The SCM repeats the last action. End the sequence after three attempts.
+        ServiceAction[] actions = automatic
+            ? [new(RestartService, 5_000), new(RestartService, 30_000), new(RestartService, 120_000), new(NoFailureAction, 0)]
+            : [new(NoFailureAction, 0)];
+        var pinned = GCHandle.Alloc(actions, GCHandleType.Pinned);
+        try
+        {
+            var recovery = new ServiceFailureActions
+            {
+                ResetPeriod = 24 * 60 * 60,
+                ActionCount = (uint)actions.Length,
+                Actions = pinned.AddrOfPinnedObject()
+            };
+            if (!ChangeServiceFailureActions(service, ServiceFailureActionsInfo, ref recovery))
+                throw NativeError();
+        }
+        finally { pinned.Free(); }
+
+        uint recoverOnReportedFailure = automatic ? 1u : 0u;
+        if (!ChangeServiceConfig2(service, ServiceFailureActionsFlagInfo, ref recoverOnReportedFailure))
             throw NativeError();
     }
 
@@ -342,12 +385,14 @@ internal static class WindowsService
         RequirePackagedExecutable();
         using var manager = Connect();
         using var service = Open(manager, owner, QueryConfig | QueryStatus | ChangeConfig | StopAccess | StartAccess);
-        var current = ReadConfig(service).Image;
+        var config = ReadConfig(service);
+        var current = config.Image;
         int closingQuote = current.IndexOf('"', 1);
         if (!current.StartsWith('"') || closingQuote < 2)
             throw new InvalidOperationException("The installed service image is invalid.");
         var previousDirectory = ValidatedVersionDirectory(owner, current[1..closingQuote]);
-        if (current != ImageCommand(previousDirectory, owner, stateDirectory))
+        if (current != ImageCommand(previousDirectory, owner, stateDirectory) &&
+            current != ImageCommand(previousDirectory, owner, stateDirectory, LegacyRunArgument))
             throw new InvalidOperationException("The installed service is configured for a different state directory.");
 
         var initialState = GetStatus(service).State;
@@ -359,6 +404,7 @@ internal static class WindowsService
             StopAsync(service).GetAwaiter().GetResult();
             ChangeImage(service, ImageCommand(staged, owner, stateDirectory));
             changed = true;
+            ConfigureRecovery(service, config.StartType == StartAutomatic);
             if (wasRunning)
                 StartAsync(service).GetAwaiter().GetResult();
         }
@@ -383,8 +429,8 @@ internal static class WindowsService
             throw NativeError();
     }
 
-    private static string ImageCommand(string directory, SecurityIdentifier owner, string stateDirectory) =>
-        $"\"{Path.Combine(directory, LauncherFile)}\" --service-run {owner.Value} \"{stateDirectory}\"";
+    private static string ImageCommand(string directory, SecurityIdentifier owner, string stateDirectory, string argument = RunArgument) =>
+        $"\"{Path.Combine(directory, LauncherFile)}\" {argument} {owner.Value} \"{stateDirectory}\"";
 
     private static string StageBinaries(SecurityIdentifier owner)
     {
@@ -550,22 +596,23 @@ internal static class WindowsService
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (Exception) { exitCode = 1066; }
-        finally
-        {
-            Report(handle, Stopped, exitCode);
-            GC.KeepAlive(handler);
-        }
+        Report(handle, Stopped, exitCode);
+        GC.KeepAlive(handler);
 
         async Task RunWorkerAsync()
         {
             RejectLink(stateDirectory);
             if (!Directory.Exists(stateDirectory))
                 throw new DirectoryNotFoundException("The configured Thunderbridge state directory is unavailable.");
+            if (!new SettingsStore(stateDirectory).Load().Accounts.Any(account => account.Enabled))
+                return;
             await using var worker = await BridgeWorker.StartAsync(core, stateDirectory, stop.Token);
             Report(handle, Running);
-            int workerExit = await worker.Completion.WaitAsync(stop.Token);
-            if (workerExit != 0)
-                exitCode = 1066;
+            await worker.Completion.WaitAsync(stop.Token);
+            // Report an unexpected worker exit as a process failure even before the next boot.
+            // Windows applies the non-crash recovery flag only after reboot.
+            if (!stop.IsCancellationRequested)
+                Environment.Exit(1);
         }
     }
 
@@ -679,6 +726,23 @@ internal static class WindowsService
         public IntPtr Image;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly struct ServiceAction(uint type, uint delay)
+    {
+        private readonly uint type = type;
+        private readonly uint delay = delay;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ServiceFailureActions
+    {
+        public uint ResetPeriod;
+        public IntPtr RebootMessage;
+        public IntPtr Command;
+        public uint ActionCount;
+        public IntPtr Actions;
+    }
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private readonly struct ServiceTableEntry(string? name, IntPtr callback)
     {
@@ -702,6 +766,8 @@ internal static class WindowsService
         string? image, string? group, IntPtr tag, string? dependencies, string? user, string? password, string? displayName);
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool ChangeServiceConfig2(ServiceHandle service, uint infoType, ref uint info);
+    [DllImport("advapi32.dll", EntryPoint = "ChangeServiceConfig2W", ExactSpelling = true, SetLastError = true)]
+    private static extern bool ChangeServiceFailureActions(ServiceHandle service, uint infoType, ref ServiceFailureActions info);
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool SetServiceObjectSecurity(ServiceHandle service, uint securityInformation, byte[] descriptor);
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]

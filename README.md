@@ -21,20 +21,25 @@ or a local publish. The executable contains the Rust bridge and requires the
    authenticator code and separate mailbox password when Proton requires them. For CAPTCHA, the panel
    opens Proton in your browser and can save the [browser helper](#captcha-userscript).
 2. Select **Start bridge**. Each enabled account has its own IMAP and SMTP ports. The first pair defaults
-   to `1993` and `1465`. Use **Edit ports** to change the ports or disable an account.
-3. Use **Export TLS certificate** and keep the SHA-256 fingerprint shown by the panel. In Thunderbird,
+   to `1993` and `1465`. Use **Edit connection** to change the ports, toggle **Use SSL/TLS** or disable
+   an account. SSL/TLS is the default for new and existing accounts. The selected ports stay the same
+   when you change connection security.
+3. For an account using SSL/TLS, use **Export TLS certificate** and keep the SHA-256 fingerprint shown by the panel. In Thunderbird,
    open **Settings → Privacy & Security → Manage Certificates → Servers → Add Exception**. Add the two
    endpoints `127.0.0.1:<IMAP port>` and `127.0.0.1:<SMTP port>`, checking the displayed fingerprint
    against the panel before trusting either endpoint.
-4. Set up Thunderbird manually with `127.0.0.1`, the selected account's ports, **SSL/TLS** and **Normal
-   password**. Use **Show bridge password** for both IMAP and SMTP. **Sign in again** replaces this password.
+4. Set up Thunderbird manually with `127.0.0.1`, the selected account's ports and **Normal password**.
+   Use **SSL/TLS** when it is on in the panel, or **None** when it is off. Select **Show bridge password**
+   for both IMAP and SMTP. **Sign in again** replaces this password.
 
-With **Start with Windows** enabled, the bridge runs as a Windows service before sign-in. Windows
-asks for permission to install or change the service. When autostart is off, **Start bridge** and
-**Stop bridge** control it manually. An installed service can keep running after you close the panel.
-If the service has never been installed, closing the panel stops the manual bridge. **Remove service**
-keeps configured accounts and returns to manual mode. Open a newer executable and select
-**Update service** to apply that version to the installed Windows service.
+With **Start with Windows** enabled, the bridge runs as a Windows service before sign-in and keeps
+running when you close the panel. Windows asks for permission to install or change the service.
+Windows can retry an unexpected failure up to three times. Turning autostart off switches the service
+to manual startup and leaves the current instance running. Use **Stop bridge** to stop it or
+**Remove service** to uninstall the Windows service and keep your accounts. If the service has never
+been installed, closing the panel stops the manual bridge. Open a newer executable and select
+**Update service** to apply that version to the installed Windows service. The panel prompts for a
+service update if you select a connection mode the installed version cannot use.
 
 The panel keeps its state under `%LOCALAPPDATA%\Thunderbridge\state`. Local CLI sessions use the
 CLI's original config directory. Sign in through the panel to add existing Proton accounts there.
@@ -54,7 +59,8 @@ dotnet publish desktop/Thunderbridge.Desktop -c Release -r win-x64 --self-contai
 ```
 
 Run `target/windows-desktop/Thunderbridge.exe`. The desktop integration tests exercise the JSON
-login dialogue, DPAPI, Windows service metadata, and four TLS listeners using synthetic accounts.
+login dialogue, DPAPI, Windows service metadata, and a mix of TLS and plain loopback listeners
+using synthetic accounts.
 
 ### GitHub releases
 
@@ -310,8 +316,8 @@ allow it for the helper. Sign in again to open a fresh verification page after a
 
 ## Security notes
 
-- All servers bind to `127.0.0.1`. The Windows panel uses TLS on both mail client ports. The legacy
-  CLI's plaintext mode sends the bridge password before authenticating the local server.
+- All servers bind to `127.0.0.1`. In the Windows panel, TLS is the default for both mail client
+  ports. Plaintext connections send the bridge password without authenticating the local server.
 - The Rust session store uses the generated bridge password as its encryption key. The Windows
   panel saves a copy of that password encrypted with Windows DPAPI for the current Windows user.
 - Traffic to Proton is HTTPS/TLS. PGP decryption happens in memory, locally.

@@ -37,6 +37,26 @@ function Assert-Status([string] $Expected) {
     finally { $service.Dispose() }
 }
 
+function Assert-RecoveryAfterWorkerExit {
+    $current = Get-CimInstance Win32_Service -Filter "Name = '$serviceName'"
+    if ($current.State -ne 'Running' -or $current.ProcessId -eq 0) {
+        throw 'Expected a running fixture service before checking recovery.'
+    }
+    $workers = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($current.ProcessId) AND Name = 'thunderbridge-core.exe'")
+    if ($workers.Count -ne 1) { throw 'Expected exactly one worker owned by the fixture service.' }
+    Stop-Process -Id $workers[0].ProcessId -Force
+
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 250
+        $next = Get-CimInstance Win32_Service -Filter "Name = '$serviceName'"
+        if ($next.State -eq 'Running' -and $next.ProcessId -ne 0 -and $next.ProcessId -ne $current.ProcessId) {
+            return
+        }
+    } while ($wait.Elapsed -lt [TimeSpan]::FromSeconds(40))
+    throw 'Windows did not restart the fixture service after its worker exited.'
+}
+
 Add-Type -TypeDefinition @'
 using System;
 using System.IO;
@@ -102,11 +122,18 @@ try {
     [ThunderbridgeServiceProbe]::Check($imap, '* OK', $cert)
     [ThunderbridgeServiceProbe]::Check($smtp, '220', $cert)
 
+    Assert-RecoveryAfterWorkerExit
+    [ThunderbridgeServiceProbe]::Check($imap, '* OK', $cert)
+    [ThunderbridgeServiceProbe]::Check($smtp, '220', $cert)
+
     Invoke-ServiceAdmin 'manual'
     Assert-Mode 'Manual'
+    Assert-Status 'Running'
     Stop-Service -Name $serviceName
     Assert-Status 'Stopped'
-    Write-Output 'Service install, startup mode, LocalService TLS, update, and stop passed.'
+    Start-Sleep -Seconds 7
+    if ((Get-Service -Name $serviceName).Status -ne 'Stopped') { throw 'A normal stop unexpectedly triggered a restart.' }
+    Write-Output 'Service install, startup mode, LocalService TLS, update, recovery, and explicit stop passed.'
 }
 finally {
     try {

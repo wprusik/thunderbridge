@@ -20,7 +20,7 @@ internal sealed class Dashboard : Form
     private readonly Button updateService = Button("Update service");
     private readonly Button removeService = Button("Remove service");
     private readonly PanelButton add = new("Add account");
-    private readonly Button edit = Button("Edit ports");
+    private readonly Button edit = Button("Edit connection");
     private readonly Button reconnect = Button("Sign in again");
     private readonly Button remove = Button("Remove account");
     private readonly Button password = Button("Show bridge password");
@@ -136,7 +136,7 @@ internal sealed class Dashboard : Form
         list.DefaultCellStyle.Padding = new(10, 0, 5, 0);
         list.RowTemplate.Height = 42;
         list.AccessibleName = "Proton Mail accounts";
-        foreach (var (key, title, size) in new[] { ("Name", "Proton username", 45), ("State", "State", 21), ("Imap", "IMAP TLS", 17), ("Smtp", "SMTP TLS", 17) })
+        foreach (var (key, title, size) in new[] { ("Name", "Proton username", 36), ("State", "State", 16), ("Security", "Security", 22), ("Imap", "IMAP", 13), ("Smtp", "SMTP", 13) })
         {
             list.Columns.Add(new DataGridViewTextBoxColumn { Name = key, HeaderText = title, FillWeight = size, SortMode = DataGridViewColumnSortMode.NotSortable });
         }
@@ -161,26 +161,28 @@ internal sealed class Dashboard : Form
         startStop.Primary = available && !Running;
         startStop.Enabled = !busy && !transitioning && (Running || available);
         serviceStatus.Update(Running, transitioning);
-        serviceDescription.Text = service.State is { Length: > 0 } state ? state : service.Installed
-            ? "Windows service installed. You can close the panel while it runs."
-            : "Manual mode runs while this panel is open.";
+        serviceDescription.Text = service.State ?? (service.Automatic
+            ? "Starts before Windows sign-in and keeps running when you close the panel."
+            : service.Installed ? "The installed service can run with the panel closed." : "Manual mode runs while this panel is open.");
         automatic.Checked = service.Automatic;
-        automatic.Enabled = !busy && (service.Installed || available);
+        automatic.Enabled = !busy && !transitioning && (service.Automatic || available);
         updateService.Visible = removeService.Visible = service.Installed;
         updateService.Enabled = removeService.Enabled = !busy && !transitioning;
         add.Primary = !available;
         add.Enabled = !busy && !transitioning && settings.Accounts.Count < 32;
         edit.Enabled = reconnect.Enabled = remove.Enabled = !busy && !transitioning && selected is not null;
         password.Enabled = !busy && selected?.ProtectedPassword is not null;
-        certificate.Enabled = !busy && settings.Accounts.Count > 0;
+        certificate.Enabled = !busy && settings.Accounts.Any(account => account.UseTls);
         list.Enabled = !busy;
         bool hasAccounts = settings.Accounts.Count > 0;
         list.Visible = hasAccounts;
         emptyAccounts.Visible = !hasAccounts;
         edit.Visible = reconnect.Visible = remove.Visible = accountTools.Visible = hasAccounts;
         accountDetails.Visible = selected is not null;
-        accountDetails.Text = "Server 127.0.0.1  ·  SSL/TLS  ·  Normal password";
+        accountDetails.Text = $"Server 127.0.0.1  ·  {SecurityLabel(selected)}  ·  Normal password";
     }
+
+    private static string SecurityLabel(BridgeAccount? account) => account?.UseTls == false ? "No encryption" : "SSL/TLS";
 
     private void ReloadAccounts(string? select = null)
     {
@@ -188,7 +190,7 @@ internal sealed class Dashboard : Form
         list.Rows.Clear();
         foreach (var account in settings.Accounts)
         {
-            int row = list.Rows.Add(account.Username, account.Enabled ? "Enabled" : "Disabled", account.ImapPort, account.SmtpPort);
+            int row = list.Rows.Add(account.Username, account.Enabled ? "Enabled" : "Disabled", SecurityLabel(account), account.ImapPort, account.SmtpPort);
             list.Rows[row].Tag = account;
             if (account.Username == select) list.CurrentCell = list.Rows[row].Cells[0];
         }
@@ -221,6 +223,7 @@ internal sealed class Dashboard : Form
         var account = form.Account;
         var proposed = new BridgeSettings(previous is null ? [..settings.Accounts, account]
             : settings.Accounts.Select(item => item == previous ? account : item).ToList());
+        await EnsureServiceSupportsConnectionsAsync(proposed);
         await WithBridgePausedAsync(async () =>
         {
             if (previous is null)
@@ -230,7 +233,9 @@ internal sealed class Dashboard : Form
             }
             Save(proposed, account.Username);
         });
-        Notify(previous is null ? "Account added. Use its bridge password in your mail client." : "Account settings saved.");
+        Notify(previous is null ? "Account added. Use its bridge password in your mail client."
+            : previous.UseTls != account.UseTls ? $"Account saved. Set IMAP and SMTP to {SecurityLabel(account)} in your mail client."
+            : "Account settings saved.");
     }
 
     private async Task ReconnectAsync()
@@ -307,7 +312,8 @@ internal sealed class Dashboard : Form
     private async Task WithBridgePausedAsync(Func<Task> change)
     {
         RefreshService();
-        bool wasRunning = Running;
+        bool wasRunning = Running || service.State == "Starting…";
+        bool startWhenEnabled = service.Automatic && !settings.Accounts.Any(account => account.Enabled);
         if (wasRunning) await StopAsync();
         try { await change(); }
         catch (Exception changeError)
@@ -319,7 +325,7 @@ internal sealed class Dashboard : Form
             }
             throw;
         }
-        if (wasRunning && settings.Accounts.Any(account => account.Enabled)) await StartAsync();
+        if ((wasRunning || startWhenEnabled) && settings.Accounts.Any(account => account.Enabled)) await StartAsync();
     }
 
     private async Task ToggleRunningAsync()
@@ -340,13 +346,29 @@ internal sealed class Dashboard : Form
     private async Task StartAsync()
     {
         if (!settings.Accounts.Any(account => account.Enabled)) throw new InvalidOperationException("Enable at least one account first.");
-        if (service.Installed) await WindowsService.StartAsync();
+        if (service.Installed)
+        {
+            await EnsureServiceSupportsConnectionsAsync(settings);
+            await WindowsService.StartAsync();
+        }
         else
         {
             var worker = await BridgeWorker.StartAsync(AppPaths.CorePath, AppPaths.StateDirectory, lifetime.Token);
             manualWorker = worker;
             _ = ObserveWorkerAsync(worker);
         }
+    }
+
+    private async Task EnsureServiceSupportsConnectionsAsync(BridgeSettings proposed)
+    {
+        RefreshService();
+        if (!service.Installed || service.SupportsConnectionSettings || !proposed.Accounts.Any(account => account.Enabled && !account.UseTls))
+            return;
+        Notify("Updating the installed service to apply the selected connection security…");
+        await WindowsService.UpdateAsync();
+        RefreshService();
+        if (!service.SupportsConnectionSettings)
+            throw new InvalidOperationException("The installed service could not be updated to support account connection settings.");
     }
 
     private async Task ObserveWorkerAsync(BridgeWorker worker)
@@ -366,7 +388,7 @@ internal sealed class Dashboard : Form
             manualWorker = null;
             await worker.DisposeAsync();
         }
-        if (service.Running) await WindowsService.StopAsync();
+        if (service.Running || service.State == "Starting…") await WindowsService.StopAsync();
         RefreshService();
     }
 
@@ -375,7 +397,8 @@ internal sealed class Dashboard : Form
         if (service.Automatic)
         {
             await WindowsService.SetAutomaticAsync(false);
-            Notify("Autostart disabled. Use Start bridge and Stop bridge to control the service.");
+            Notify(Running ? "Autostart disabled. The bridge stays running until you stop it."
+                : "Autostart disabled. Use Start bridge to run the service manually.");
             return;
         }
         var wasManual = manualWorker is not null;
