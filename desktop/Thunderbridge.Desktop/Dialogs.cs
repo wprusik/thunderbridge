@@ -20,11 +20,11 @@ internal sealed class AccountDialog : Form
     {
         original = account;
         Text = existing ? "Edit account" : "Add Proton account";
-        Font = new("Segoe UI", 10);
+        Appearance.StyleForm(this);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterParent;
         MaximizeBox = MinimizeBox = ShowInTaskbar = false;
-        ClientSize = new(450, 237);
+        ClientSize = new(472, 257);
         username.Text = account.Username;
         username.ReadOnly = existing;
         imap.Value = account.ImapPort;
@@ -33,8 +33,10 @@ internal sealed class AccountDialog : Form
         username.AccessibleName = "Proton username";
         imap.AccessibleName = "IMAP TLS port";
         smtp.AccessibleName = "SMTP TLS port";
+        foreach (var input in new Control[] { username, imap, smtp }) Appearance.StyleInput(input);
+        username.BorderStyle = imap.BorderStyle = smtp.BorderStyle = BorderStyle.FixedSingle;
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 5, Padding = new(18, 12, 18, 12) };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 5, Padding = new(22, 18, 22, 16) };
         layout.ColumnStyles.Add(new(SizeType.Absolute, 145));
         layout.ColumnStyles.Add(new(SizeType.Percent, 100));
         Controls.Add(layout);
@@ -44,8 +46,8 @@ internal sealed class AccountDialog : Form
         layout.Controls.Add(enabled, 1, 3);
 
         var buttons = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Fill, AutoSize = true };
-        var ok = new Button { Text = existing ? "Save" : "Continue", AutoSize = true, DialogResult = DialogResult.OK };
-        var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+        var ok = new PanelButton(existing ? "Save" : "Continue", primary: true) { DialogResult = DialogResult.OK };
+        var cancel = new PanelButton("Cancel") { DialogResult = DialogResult.Cancel };
         buttons.Controls.AddRange([ok, cancel]);
         layout.Controls.Add(buttons, 0, 4);
         layout.SetColumnSpan(buttons, 2);
@@ -54,8 +56,9 @@ internal sealed class AccountDialog : Form
 
         void AddField(string text, Control control, int row)
         {
-            layout.RowStyles.Add(new(SizeType.Absolute, 39));
+            layout.RowStyles.Add(new(SizeType.Absolute, 42));
             layout.Controls.Add(new Label { Text = text, AutoSize = true, Anchor = AnchorStyles.Left }, 0, row);
+            control.Anchor = control is TextBox ? AnchorStyles.Left | AnchorStyles.Right : AnchorStyles.Left;
             layout.Controls.Add(control, 1, row);
         }
     }
@@ -70,14 +73,16 @@ internal sealed class LoginPrompt : Form
     internal LoginPrompt(string title, string text, string? verificationUrl = null, string? reveal = null)
     {
         Text = title;
-        Font = new("Segoe UI", 10);
+        Appearance.StyleForm(this);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterParent;
         MaximizeBox = MinimizeBox = ShowInTaskbar = false;
-        ClientSize = new(480, verificationUrl is null ? 145 : 212);
+        ClientSize = new(496, verificationUrl is null ? 163 : 235);
         value.AccessibleName = title;
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new(18, 12, 18, 12) };
-        var message = new Label { Text = text, AutoSize = true, MaximumSize = new(431, 0), Margin = new(2, 0, 2, 11) };
+        value.BorderStyle = BorderStyle.FixedSingle;
+        Appearance.StyleInput(value);
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new(22, 17, 22, 16) };
+        var message = new Label { Text = text, AutoSize = true, MaximumSize = new(448, 0), Margin = new(2, 0, 2, 11), ForeColor = Appearance.Muted };
         layout.Controls.Add(message);
         Controls.Add(layout);
 
@@ -90,8 +95,8 @@ internal sealed class LoginPrompt : Form
         if (verificationUrl is not null)
         {
             var links = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
-            var browser = new Button { Text = "Open Proton verification", AutoSize = true };
-            var save = new Button { Text = "Save browser helper", AutoSize = true };
+            var browser = new PanelButton("Open Proton verification");
+            var save = new PanelButton("Save browser helper");
             browser.Click += (_, _) => LaunchBrowser(verificationUrl);
             save.Click += (_, _) => ExportHelper();
             links.Controls.AddRange([browser, save]);
@@ -99,8 +104,8 @@ internal sealed class LoginPrompt : Form
         }
 
         var row = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Fill, AutoSize = true };
-        submit = new Button { Text = reveal is null ? "Continue" : "Close", AutoSize = true };
-        cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+        submit = new PanelButton(reveal is null ? "Continue" : "Close", primary: true);
+        cancel = new PanelButton("Cancel") { DialogResult = DialogResult.Cancel };
         row.Controls.Add(submit);
         if (reveal is null) row.Controls.Add(cancel);
         layout.Controls.Add(row);

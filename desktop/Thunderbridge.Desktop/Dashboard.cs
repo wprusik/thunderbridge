@@ -7,19 +7,16 @@ namespace Thunderbridge.Desktop;
 
 internal sealed class Dashboard : Form
 {
-    private static readonly Color Ink = Color.FromArgb(30, 43, 62);
-    private static readonly Color Muted = Color.FromArgb(76, 94, 117);
-    private static readonly Color Accent = Color.FromArgb(37, 91, 178);
-    private static readonly Color Canvas = Color.FromArgb(240, 244, 249);
     private readonly SettingsStore store = new(AppPaths.StateDirectory);
     private BridgeSettings settings;
-    private readonly DataGridView list = new();
+    private readonly AccountGrid list = new();
+    private readonly Control emptyAccounts = AccountPlaceholder();
     private readonly Label serviceStatus = Label("", 13, bold: true);
-    private readonly Label serviceDescription = Label("", 10, color: Muted);
-    private readonly Label accountDetails = Label("", 10, color: Muted);
-    private readonly Label feedback = Label("", 10, color: Muted);
+    private readonly Label serviceDescription = Label("", 10, color: Appearance.Muted);
+    private readonly Label accountDetails = Label("", 10, color: Appearance.Muted);
+    private readonly Label feedback = Label("", 10, color: Appearance.Muted);
     private readonly Button startStop = Button("Start bridge", primary: true);
-    private readonly CheckBox automatic = new() { Text = "Start with Windows", AutoSize = true, AutoCheck = false };
+    private readonly CheckBox automatic = new StartSwitch();
     private readonly Button updateService = Button("Update service");
     private readonly Button removeService = Button("Remove service");
     private readonly Button add = Button("Add account", primary: true);
@@ -41,26 +38,25 @@ internal sealed class Dashboard : Form
         Text = "Thunderbridge";
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(770, 620);
-        ClientSize = new Size(925, 665);
-        BackColor = Canvas;
-        ForeColor = Ink;
-        Font = new Font("Segoe UI", 10);
-        AutoScaleMode = AutoScaleMode.Dpi;
+        ClientSize = new Size(930, 670);
+        Appearance.StyleForm(this);
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(26, 19, 26, 16), ColumnCount = 1, RowCount = 4 };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(28, 22, 28, 18), ColumnCount = 1, RowCount = 4 };
         layout.RowStyles.Add(new(SizeType.AutoSize));
         layout.RowStyles.Add(new(SizeType.AutoSize));
         layout.RowStyles.Add(new(SizeType.Percent, 100));
         layout.RowStyles.Add(new(SizeType.AutoSize));
         Controls.Add(layout);
 
-        var header = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = new Padding(0, 0, 0, 15) };
-        header.Controls.Add(Label("Thunderbridge", 25, bold: true));
-        header.Controls.Add(Label("Proton Mail in Thunderbird and other local mail clients", 10, color: Muted));
+        var brand = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty };
+        brand.Controls.Add(Label("Thunderbridge", 27, bold: true));
+        brand.Controls.Add(Label("Proton Mail for your desktop mail client", 10, color: Appearance.Muted));
+        var header = Row(new BridgeMark(), brand);
+        header.Margin = new Padding(0, 0, 0, 18);
         layout.Controls.Add(header, 0, 0);
 
         var serviceCard = Card(3);
-        serviceCard.Margin = new Padding(0, 0, 0, 14);
+        serviceCard.Margin = new Padding(0, 0, 0, 15);
         serviceCard.Controls.Add(serviceStatus, 0, 0);
         serviceCard.Controls.Add(serviceDescription, 0, 1);
         serviceCard.Controls.Add(Row(startStop, automatic, updateService, removeService), 0, 2);
@@ -72,10 +68,13 @@ internal sealed class Dashboard : Form
         accountCard.RowStyles.Add(new(SizeType.Percent, 100));
         accountCard.RowStyles.Add(new(SizeType.AutoSize));
         accountCard.RowStyles.Add(new(SizeType.AutoSize));
-        accountCard.Controls.Add(Label("Accounts", 14, bold: true), 0, 0);
+        accountCard.Controls.Add(Label("Proton accounts", 15, bold: true), 0, 0);
         accountCard.Controls.Add(Row(add, edit, reconnect, remove), 0, 1);
         ConfigureList();
-        accountCard.Controls.Add(list, 0, 2);
+        var accounts = new Panel { Dock = DockStyle.Fill, BackColor = Appearance.Input, Margin = new(0, 10, 0, 10) };
+        accounts.Controls.Add(list);
+        accounts.Controls.Add(emptyAccounts);
+        accountCard.Controls.Add(accounts, 0, 2);
         accountCard.Controls.Add(accountDetails, 0, 3);
         accountCard.Controls.Add(Row(password, certificate), 0, 4);
         layout.Controls.Add(accountCard, 0, 2);
@@ -104,10 +103,12 @@ internal sealed class Dashboard : Form
     private void ConfigureList()
     {
         list.Dock = DockStyle.Fill;
-        list.Margin = new Padding(0, 8, 0, 8);
-        list.BackgroundColor = Color.White;
-        list.BorderStyle = BorderStyle.FixedSingle;
-        list.GridColor = Canvas;
+        list.Margin = Padding.Empty;
+        list.BackgroundColor = Appearance.Input;
+        list.BorderStyle = BorderStyle.None;
+        list.GridColor = Appearance.Line;
+        list.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
+        list.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
         list.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
         list.MultiSelect = false;
         list.ReadOnly = true;
@@ -117,11 +118,18 @@ internal sealed class Dashboard : Form
         list.RowHeadersVisible = false;
         list.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
         list.EnableHeadersVisualStyles = false;
-        list.ColumnHeadersDefaultCellStyle.BackColor = Canvas;
-        list.ColumnHeadersDefaultCellStyle.ForeColor = Ink;
-        list.DefaultCellStyle.SelectionBackColor = Color.FromArgb(214, 230, 253);
-        list.DefaultCellStyle.SelectionForeColor = Ink;
-        list.RowTemplate.Height = 36;
+        list.ColumnHeadersDefaultCellStyle.BackColor = Appearance.Line;
+        list.ColumnHeadersDefaultCellStyle.ForeColor = Appearance.Ink;
+        list.ColumnHeadersDefaultCellStyle.SelectionBackColor = Appearance.Line;
+        list.ColumnHeadersDefaultCellStyle.SelectionForeColor = Appearance.Ink;
+        list.ColumnHeadersDefaultCellStyle.Padding = new(10, 0, 5, 0);
+        list.ColumnHeadersHeight = 38;
+        list.DefaultCellStyle.BackColor = Appearance.Input;
+        list.DefaultCellStyle.ForeColor = Appearance.Ink;
+        list.DefaultCellStyle.SelectionBackColor = Color.FromArgb(57, 47, 101);
+        list.DefaultCellStyle.SelectionForeColor = Appearance.Ink;
+        list.DefaultCellStyle.Padding = new(10, 0, 5, 0);
+        list.RowTemplate.Height = 42;
         list.AccessibleName = "Proton Mail accounts";
         foreach (var (key, title, size) in new[] { ("Name", "Proton username", 45), ("State", "State", 21), ("Imap", "IMAP TLS", 17), ("Smtp", "SMTP TLS", 17) })
         {
@@ -145,7 +153,8 @@ internal sealed class Dashboard : Form
         var available = settings.Accounts.Any(account => account.Enabled);
         startStop.Text = Running ? "Stop bridge" : "Start bridge";
         startStop.Enabled = !busy && (Running || available);
-        serviceStatus.Text = Running ? "Bridge running" : "Bridge stopped";
+        serviceStatus.Text = Running ? "●  Bridge running" : "○  Bridge stopped";
+        serviceStatus.ForeColor = Running ? Appearance.Success : Appearance.Muted;
         serviceDescription.Text = service.State is { Length: > 0 } state ? state : service.Installed
             ? "Windows service installed. You can close the panel while it runs."
             : "Manual mode runs while this panel is open.";
@@ -158,7 +167,10 @@ internal sealed class Dashboard : Form
         password.Enabled = !busy && selected?.ProtectedPassword is not null;
         certificate.Enabled = !busy && settings.Accounts.Count > 0;
         list.Enabled = !busy;
-        accountDetails.Text = selected is null ? "Add a Proton account to set up your mail client."
+        bool hasAccounts = settings.Accounts.Count > 0;
+        list.Visible = hasAccounts;
+        emptyAccounts.Visible = !hasAccounts;
+        accountDetails.Text = selected is null ? "Mail connections use SSL/TLS on 127.0.0.1."
             : $"127.0.0.1  ·  SSL/TLS  ·  Normal password  ·  Username {selected.Username}";
     }
 
@@ -403,27 +415,16 @@ internal sealed class Dashboard : Form
     private void Notify(string message, bool error = false)
     {
         feedback.Text = message;
-        feedback.ForeColor = error ? Color.FromArgb(157, 41, 52) : Muted;
+        feedback.ForeColor = error ? Appearance.Error : Appearance.Muted;
     }
 
     private static Label Label(string text, int size, bool bold = false, Color? color = null) => new()
     {
         Text = text, AutoSize = true, Font = new("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular),
-        ForeColor = color ?? Ink, Margin = new Padding(0, 1, 0, 3), MaximumSize = new Size(720, 0)
+        ForeColor = color ?? Appearance.Ink, Margin = new Padding(0, 1, 0, 4), MaximumSize = new Size(720, 0)
     };
 
-    private static Button Button(string text, bool primary = false)
-    {
-        var control = new Button { Text = text, AutoSize = true, Padding = new Padding(8, 4, 8, 4), Margin = new Padding(0, 4, 9, 3) };
-        if (primary)
-        {
-            control.FlatStyle = FlatStyle.Flat;
-            control.FlatAppearance.BorderSize = 0;
-            control.BackColor = Accent;
-            control.ForeColor = Color.White;
-        }
-        return control;
-    }
+    private static Button Button(string text, bool primary = false) => new PanelButton(text, primary);
 
     private static FlowLayoutPanel Row(params Control[] controls)
     {
@@ -432,9 +433,27 @@ internal sealed class Dashboard : Form
         return row;
     }
 
-    private static TableLayoutPanel Card(int rows) => new()
+    private static TableLayoutPanel Card(int rows) => new SurfacePanel
     {
-        Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = rows, BackColor = Color.White,
-        Padding = new Padding(16, 11, 16, 10), Margin = Padding.Empty
+        Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = rows,
+        Padding = new Padding(18, 14, 18, 13), Margin = Padding.Empty
     };
+
+    private static Control AccountPlaceholder()
+    {
+        var frame = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, ColumnCount = 1, BackColor = Appearance.Input };
+        frame.RowStyles.Add(new(SizeType.Percent, 50));
+        frame.RowStyles.Add(new(SizeType.AutoSize));
+        frame.RowStyles.Add(new(SizeType.Percent, 50));
+        var copy = new FlowLayoutPanel
+        {
+            AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Anchor = AnchorStyles.None
+        };
+        var title = Label("No accounts yet", 14, bold: true);
+        title.Anchor = AnchorStyles.None;
+        copy.Controls.Add(title);
+        copy.Controls.Add(Label("Add a Proton account to connect your mail client.", 10, color: Appearance.Muted));
+        frame.Controls.Add(copy, 0, 1);
+        return frame;
+    }
 }
