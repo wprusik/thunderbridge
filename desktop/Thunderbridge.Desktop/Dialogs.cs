@@ -1,24 +1,22 @@
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 
 namespace Thunderbridge.Desktop;
 
 internal sealed class AccountDialog : Form
 {
-    private readonly BridgeAccount original;
     private readonly TextBox username = new() { Dock = DockStyle.Fill };
-    private readonly NumericUpDown imap = new() { Minimum = 1024, Maximum = 65535, Width = 100 };
-    private readonly NumericUpDown smtp = new() { Minimum = 1024, Maximum = 65535, Width = 100 };
-    private readonly CheckBox enabled = new() { Text = "Enable this account", AutoSize = true };
+    private readonly TextBox imap = new() { Width = 106, MaxLength = 5 };
+    private readonly TextBox smtp = new() { Width = 106, MaxLength = 5 };
+    private readonly CheckBox enabled = new() { Text = "Enable this account", AutoSize = true, FlatStyle = FlatStyle.Flat };
+    private readonly Label feedback = new() { AutoSize = true, ForeColor = Appearance.Error, Visible = false, MaximumSize = new(420, 0) };
 
-    internal BridgeAccount Account => original with
-    {
-        Username = username.Text.Trim(), ImapPort = (int)imap.Value, SmtpPort = (int)smtp.Value, Enabled = enabled.Checked
-    };
+    internal BridgeAccount Account { get; private set; }
 
-    internal AccountDialog(BridgeAccount account, bool existing)
+    internal AccountDialog(BridgeAccount account, bool existing, IReadOnlyCollection<BridgeAccount> accounts)
     {
-        original = account;
+        Account = account;
         Text = existing ? "Edit account" : "Add Proton account";
         Appearance.StyleForm(this);
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -27,16 +25,18 @@ internal sealed class AccountDialog : Form
         ClientSize = new(472, 257);
         username.Text = account.Username;
         username.ReadOnly = existing;
-        imap.Value = account.ImapPort;
-        smtp.Value = account.SmtpPort;
+        imap.Text = account.ImapPort.ToString(CultureInfo.InvariantCulture);
+        smtp.Text = account.SmtpPort.ToString(CultureInfo.InvariantCulture);
         enabled.Checked = account.Enabled;
         username.AccessibleName = "Proton username";
         imap.AccessibleName = "IMAP TLS port";
         smtp.AccessibleName = "SMTP TLS port";
         foreach (var input in new Control[] { username, imap, smtp }) Appearance.StyleInput(input);
         username.BorderStyle = imap.BorderStyle = smtp.BorderStyle = BorderStyle.FixedSingle;
+        enabled.FlatAppearance.CheckedBackColor = Appearance.Accent;
+        enabled.FlatAppearance.BorderColor = Appearance.Line;
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 5, Padding = new(22, 18, 22, 16) };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 6, Padding = new(22, 18, 22, 16) };
         layout.ColumnStyles.Add(new(SizeType.Absolute, 145));
         layout.ColumnStyles.Add(new(SizeType.Percent, 100));
         Controls.Add(layout);
@@ -44,22 +44,63 @@ internal sealed class AccountDialog : Form
         AddField("IMAP TLS port", imap, 1);
         AddField("SMTP TLS port", smtp, 2);
         layout.Controls.Add(enabled, 1, 3);
+        layout.Controls.Add(feedback, 0, 4);
+        layout.SetColumnSpan(feedback, 2);
 
         var buttons = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Fill, AutoSize = true };
-        var ok = new PanelButton(existing ? "Save" : "Continue", primary: true) { DialogResult = DialogResult.OK };
+        var ok = new PanelButton(existing ? "Save" : "Continue", primary: true);
         var cancel = new PanelButton("Cancel") { DialogResult = DialogResult.Cancel };
         buttons.Controls.AddRange([ok, cancel]);
-        layout.Controls.Add(buttons, 0, 4);
+        layout.Controls.Add(buttons, 0, 5);
         layout.SetColumnSpan(buttons, 2);
         AcceptButton = ok;
         CancelButton = cancel;
+        Shown += (_, _) => { if (existing) imap.Select(); else username.Select(); };
+        ok.Click += (_, _) => SaveAccount();
 
         void AddField(string text, Control control, int row)
         {
             layout.RowStyles.Add(new(SizeType.Absolute, 42));
             layout.Controls.Add(new Label { Text = text, AutoSize = true, Anchor = AnchorStyles.Left }, 0, row);
-            control.Anchor = control is TextBox ? AnchorStyles.Left | AnchorStyles.Right : AnchorStyles.Left;
+            control.Anchor = control == username ? AnchorStyles.Left | AnchorStyles.Right : AnchorStyles.Left;
             layout.Controls.Add(control, 1, row);
+        }
+
+        void SaveAccount()
+        {
+            if (!ReadPort(imap, out int imapPort) || !ReadPort(smtp, out int smtpPort)) return;
+            var candidate = account with { Username = username.Text.Trim(), ImapPort = imapPort, SmtpPort = smtpPort, Enabled = enabled.Checked };
+            try
+            {
+                var proposed = accounts.Where(item => !existing || item != account).Append(candidate).ToList();
+                SettingsStore.Validate(new(proposed));
+            }
+            catch (InvalidDataException ex)
+            {
+                ShowError(ex.Message);
+                return;
+            }
+
+            Account = candidate;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+
+        bool ReadPort(TextBox input, out int port)
+        {
+            if (int.TryParse(input.Text, NumberStyles.None, CultureInfo.InvariantCulture, out port) && port is >= 1024 and <= 65535)
+                return true;
+            ShowError("Enter a port from 1024 to 65535.");
+            input.Focus();
+            input.SelectAll();
+            return false;
+        }
+
+        void ShowError(string message)
+        {
+            feedback.Text = message;
+            if (!feedback.Visible) ClientSize = new(ClientSize.Width, ClientSize.Height + 46);
+            feedback.Visible = true;
         }
     }
 }

@@ -17,7 +17,7 @@ internal static class Program
                 return 0;
             }
             AppPaths.PrepareState();
-            Application.Run(new Dashboard());
+            Application.Run(new Dashboard(new SettingsStore(AppPaths.StateDirectory)));
             return 0;
         }
         catch (Exception ex)

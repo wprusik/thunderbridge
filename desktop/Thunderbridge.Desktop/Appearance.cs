@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using PanelTheme = Thunderbridge.Desktop.Appearance;
@@ -77,8 +78,21 @@ internal sealed class SurfacePanel : TableLayoutPanel
 
 internal sealed class PanelButton : Button
 {
-    private readonly bool primary;
     private bool hovered;
+    private bool pressed;
+    private bool primary;
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    internal bool Primary
+    {
+        get => primary;
+        set
+        {
+            if (primary == value) return;
+            primary = value;
+            Invalidate();
+        }
+    }
 
     internal PanelButton(string caption, bool primary = false)
     {
@@ -110,8 +124,8 @@ internal sealed class PanelButton : Button
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
         using var path = Appearance.Round(new(1, 1, Width - 3, Height - 3), 9);
         Color background = !Enabled ? Appearance.Input : primary
-            ? hovered ? Appearance.AccentHover : Appearance.Accent
-            : hovered ? Appearance.Line : Appearance.Input;
+            ? pressed ? Color.FromArgb(97, 72, 185) : hovered ? Appearance.AccentHover : Appearance.Accent
+            : pressed ? Appearance.Surface : hovered ? Appearance.Line : Appearance.Input;
         using var fill = new SolidBrush(background);
         using var border = new Pen(Focused && Enabled ? Appearance.AccentInk : primary && Enabled ? background : Appearance.Line);
         e.Graphics.FillPath(fill, path);
@@ -122,6 +136,9 @@ internal sealed class PanelButton : Button
 
     protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
     protected override void OnMouseLeave(EventArgs e) { hovered = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseDown(MouseEventArgs e) { pressed = e.Button == MouseButtons.Left; Invalidate(); base.OnMouseDown(e); }
+    protected override void OnMouseUp(MouseEventArgs e) { pressed = false; Invalidate(); base.OnMouseUp(e); }
+    protected override void OnMouseCaptureChanged(EventArgs e) { pressed = false; Invalidate(); base.OnMouseCaptureChanged(e); }
     protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
     protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
 }
@@ -190,4 +207,31 @@ internal sealed class BridgeMark : Control
 internal sealed class AccountGrid : DataGridView
 {
     internal AccountGrid() => DoubleBuffered = true;
+}
+
+internal sealed class ServiceIndicator : Label
+{
+    internal ServiceIndicator()
+    {
+        AutoSize = true;
+        Padding = new(20, 0, 0, 0);
+        Margin = new(0, 1, 0, 4);
+        Font = new("Segoe UI", 13, FontStyle.Bold);
+    }
+
+    internal void Update(bool running, bool transitioning)
+    {
+        Text = transitioning ? "Bridge changing status" : running ? "Bridge running" : "Bridge stopped";
+        ForeColor = transitioning ? Appearance.AccentInk : running ? Appearance.Success : Appearance.Muted;
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using var fill = new SolidBrush(ForeColor);
+        int size = Math.Max(7, Font.Height / 3);
+        e.Graphics.FillEllipse(fill, 2, (Height - size) / 2, size, size);
+    }
 }
